@@ -36,13 +36,21 @@ STATIC_DIR = BASE_DIR / "static"
 DEFAULT_HOST = "http://127.0.0.1:11434"
 DEFAULT_NUM_CTX = 8192
 DEFAULT_PORT = 8080
-DEFAULT_BIND = "0.0.0.0"
+DEFAULT_BIND = "127.0.0.1"
 DEFAULT_ALLOWED_CIDRS = "10.11.1.0/24,127.0.0.0/8,::1/128"
 
 SESSION_COOKIE_NAME = "ochat_session"
 SESSION_TTL_DAYS = 30
 PBKDF2_ITERATIONS = 200_000
 USERNAME_RE = re.compile(r"^[a-zA-Z0-9._-]{3,32}$")
+
+
+def _safe_urlopen(req: urllib.request.Request, *, timeout: float):
+    """Abre solo URLs con esquema http o https (evita file:// u otros esquemas)."""
+    scheme = urllib.parse.urlparse(req.full_url).scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"Esquema de URL no permitido: {scheme!r}")
+    return urllib.request.urlopen(req, timeout=timeout)  # nosec B310
 
 
 def get_ollama_host() -> str:
@@ -408,7 +416,8 @@ class ChatStore:
             uid = int(cur.lastrowid)
             self.conn.commit()
             user = self.get_user(uid)
-            assert user is not None
+            if user is None:
+                raise RuntimeError("No se pudo recuperar el usuario recién creado.")
             return user
 
     def authenticate_user(self, username: str, password: str) -> User | None:
@@ -631,7 +640,8 @@ class ChatStore:
             )
             self.conn.commit()
             session = self.get_session(session_id)
-            assert session is not None
+            if session is None:
+                raise RuntimeError("No se pudo recuperar la sesión recién creada.")
             return session
 
     def update_session(
@@ -675,8 +685,9 @@ class ChatStore:
             values.append(user_id)
 
         with self._lock:
+            # Solo nombres de columna fijos en fields/where_sql; los valores van parametrizados con '?'.
             cur = self.conn.execute(
-                f"UPDATE sessions SET {', '.join(fields)} WHERE {where_sql}",
+                f"UPDATE sessions SET {', '.join(fields)} WHERE {where_sql}",  # nosec B608
                 values,
             )
             self.conn.commit()
@@ -787,7 +798,7 @@ class OllamaClient:
         url = f"{self.host}/api/tags"
         req = urllib.request.Request(url, method="GET")
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with _safe_urlopen(req, timeout=timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
         except urllib.error.HTTPError as exc:
             detail = self._extract_error(exc.read())
@@ -839,7 +850,7 @@ class OllamaClient:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        return urllib.request.urlopen(req, timeout=300)
+        return _safe_urlopen(req, timeout=300)
 
     def chat_stream(
         self,
@@ -1002,7 +1013,7 @@ class GeminiClient:
             method="GET",
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with _safe_urlopen(req, timeout=timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
         except Exception:
             return [
@@ -1091,7 +1102,7 @@ class GeminiClient:
             },
             method="POST",
         )
-        return urllib.request.urlopen(req, timeout=180)
+        return _safe_urlopen(req, timeout=180)
 
     def chat_stream(
         self,
@@ -1872,7 +1883,8 @@ class OllamaWebHandler(BaseHTTPRequestHandler):
                 self.app.store.update_user_admin(uid, want_admin)
 
             updated_user = self.app.store.get_user(uid)
-            assert updated_user is not None
+            if updated_user is None:
+                raise RuntimeError("No se pudo recuperar el usuario actualizado.")
             self._send_json({"user": asdict(updated_user)})
             return
 
