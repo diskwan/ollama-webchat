@@ -2,6 +2,8 @@
   "use strict";
 
   const state = {
+    user: null,
+    setupRequired: false,
     sessions: [],
     activeSession: null,
     messages: [],
@@ -22,6 +24,11 @@
     newChatBtn: document.getElementById("new-chat-btn"),
     sessionSearch: document.getElementById("session-search"),
     sessionList: document.getElementById("session-list"),
+    currentUsername: document.getElementById("current-username"),
+    currentUserRole: document.getElementById("current-user-role"),
+    manageUsersBtn: document.getElementById("manage-users-btn"),
+    changePasswordBtn: document.getElementById("change-password-btn"),
+    logoutBtn: document.getElementById("logout-btn"),
     statusDot: document.getElementById("status-dot"),
     statusText: document.getElementById("status-text"),
     themeToggleBtn: document.getElementById("theme-toggle-btn"),
@@ -51,6 +58,33 @@
     attachmentBar: document.getElementById("attachment-bar"),
     attachmentName: document.getElementById("attachment-name"),
     removeAttachmentBtn: document.getElementById("remove-attachment-btn"),
+    authOverlay: document.getElementById("auth-overlay"),
+    authTitle: document.getElementById("auth-title"),
+    authSubtitle: document.getElementById("auth-subtitle"),
+    authForm: document.getElementById("auth-form"),
+    authUsername: document.getElementById("auth-username"),
+    authPassword: document.getElementById("auth-password"),
+    authConfirmGroup: document.getElementById("auth-confirm-group"),
+    authPasswordConfirm: document.getElementById("auth-password-confirm"),
+    authError: document.getElementById("auth-error"),
+    authSubmitBtn: document.getElementById("auth-submit-btn"),
+    passwordModal: document.getElementById("password-modal"),
+    closePasswordModal: document.getElementById("close-password-modal"),
+    passwordForm: document.getElementById("password-form"),
+    currentPwInput: document.getElementById("current-pw-input"),
+    newPwInput: document.getElementById("new-pw-input"),
+    confirmPwInput: document.getElementById("confirm-pw-input"),
+    passwordError: document.getElementById("password-error"),
+    passwordSuccess: document.getElementById("password-success"),
+    usersModal: document.getElementById("users-modal"),
+    closeUsersModal: document.getElementById("close-users-modal"),
+    createUserForm: document.getElementById("create-user-form"),
+    newUserName: document.getElementById("new-user-name"),
+    newUserPass: document.getElementById("new-user-pass"),
+    newUserAdmin: document.getElementById("new-user-admin"),
+    usersError: document.getElementById("users-error"),
+    usersFeedback: document.getElementById("users-feedback"),
+    usersTableWrap: document.getElementById("users-table-wrap"),
   };
 
   function escapeHtml(text) {
@@ -212,6 +246,11 @@
     });
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
+      if (resp.status === 401 && !url.startsWith("/api/auth/")) {
+        state.user = null;
+        renderCurrentUser();
+        showAuthOverlay(false);
+      }
       throw new Error(data.error || `Error HTTP ${resp.status}`);
     }
     return data;
@@ -846,11 +885,320 @@
         btn.textContent = "Error";
       }
     });
+
+    // --- Auth & User Management ---
+    els.authForm.addEventListener("submit", handleAuthSubmit);
+    els.logoutBtn.addEventListener("click", handleLogout);
+
+    els.changePasswordBtn.addEventListener("click", openPasswordModal);
+    els.closePasswordModal.addEventListener("click", () => {
+      els.passwordModal.hidden = true;
+    });
+    els.passwordModal.addEventListener("click", (ev) => {
+      if (ev.target === els.passwordModal) els.passwordModal.hidden = true;
+    });
+    els.passwordForm.addEventListener("submit", handlePasswordSubmit);
+
+    els.manageUsersBtn.addEventListener("click", openUsersModal);
+    els.closeUsersModal.addEventListener("click", () => {
+      els.usersModal.hidden = true;
+    });
+    els.usersModal.addEventListener("click", (ev) => {
+      if (ev.target === els.usersModal) els.usersModal.hidden = true;
+    });
+    els.createUserForm.addEventListener("submit", handleCreateUser);
   }
 
-  async function init() {
-    initTheme();
-    bindEvents();
+  function renderCurrentUser() {
+    if (!state.user) {
+      els.currentUsername.textContent = "";
+      els.currentUserRole.hidden = true;
+      els.manageUsersBtn.hidden = true;
+      return;
+    }
+    els.currentUsername.textContent = state.user.username;
+    els.currentUserRole.hidden = !state.user.is_admin;
+    els.manageUsersBtn.hidden = !state.user.is_admin;
+  }
+
+  function showAuthOverlay(setupRequired) {
+    state.setupRequired = setupRequired;
+    els.authError.hidden = true;
+    els.authError.textContent = "";
+    els.authPassword.value = "";
+    els.authPasswordConfirm.value = "";
+
+    if (setupRequired) {
+      els.authTitle.textContent = "Crear administrador";
+      els.authSubtitle.textContent =
+        "Primera ejecución: crea la cuenta administradora para proteger el acceso.";
+      els.authConfirmGroup.hidden = false;
+      els.authPasswordConfirm.required = true;
+      els.authSubmitBtn.textContent = "Crear cuenta y entrar";
+    } else {
+      els.authTitle.textContent = "Iniciar sesión";
+      els.authSubtitle.textContent =
+        "Accede a tus conversaciones privadas en Ollama LAN.";
+      els.authConfirmGroup.hidden = true;
+      els.authPasswordConfirm.required = false;
+      els.authSubmitBtn.textContent = "Entrar";
+    }
+
+    els.authOverlay.hidden = false;
+    window.setTimeout(() => els.authUsername.focus(), 30);
+  }
+
+  function hideAuthOverlay() {
+    els.authOverlay.hidden = true;
+    els.authError.hidden = true;
+    els.authPassword.value = "";
+    els.authPasswordConfirm.value = "";
+  }
+
+  async function handleAuthSubmit(ev) {
+    ev.preventDefault();
+    els.authError.hidden = true;
+
+    const username = els.authUsername.value.trim();
+    const password = els.authPassword.value;
+
+    if (state.setupRequired) {
+      if (password !== els.authPasswordConfirm.value) {
+        els.authError.textContent = "Las contraseñas no coinciden.";
+        els.authError.hidden = false;
+        return;
+      }
+    }
+
+    const endpoint = state.setupRequired ? "/api/auth/setup" : "/api/auth/login";
+    try {
+      const data = await apiFetch(endpoint, {
+        method: "POST",
+        body: JSON.stringify({ username, password }),
+      });
+      state.user = data.user;
+      state.setupRequired = false;
+      renderCurrentUser();
+      hideAuthOverlay();
+      await loadWorkspace();
+    } catch (err) {
+      els.authError.textContent = err.message;
+      els.authError.hidden = false;
+    }
+  }
+
+  async function handleLogout() {
+    if (state.streaming && state.abortController) {
+      state.abortController.abort();
+    }
+    try {
+      await apiFetch("/api/auth/logout", { method: "POST" });
+    } catch {
+      // Ignore network error on logout
+    }
+    state.user = null;
+    state.sessions = [];
+    state.activeSession = null;
+    state.messages = [];
+    renderCurrentUser();
+    renderSessions();
+    renderMessages();
+    els.usersModal.hidden = true;
+    els.passwordModal.hidden = true;
+    showAuthOverlay(false);
+  }
+
+  function openPasswordModal() {
+    els.passwordForm.reset();
+    els.passwordError.hidden = true;
+    els.passwordSuccess.hidden = true;
+    els.passwordModal.hidden = false;
+    setSidebarOpen(false);
+    window.setTimeout(() => els.currentPwInput.focus(), 30);
+  }
+
+  async function handlePasswordSubmit(ev) {
+    ev.preventDefault();
+    els.passwordError.hidden = true;
+    els.passwordSuccess.hidden = true;
+    if (els.newPwInput.value !== els.confirmPwInput.value) {
+      els.passwordError.textContent = "Las contraseñas nuevas no coinciden.";
+      els.passwordError.hidden = false;
+      return;
+    }
+    try {
+      await apiFetch("/api/auth/password", {
+        method: "POST",
+        body: JSON.stringify({
+          current_password: els.currentPwInput.value,
+          new_password: els.newPwInput.value,
+        }),
+      });
+      els.passwordForm.reset();
+      els.passwordSuccess.textContent = "Contraseña actualizada.";
+      els.passwordSuccess.hidden = false;
+    } catch (err) {
+      els.passwordError.textContent = err.message;
+      els.passwordError.hidden = false;
+    }
+  }
+
+  async function openUsersModal() {
+    els.usersError.hidden = true;
+    els.usersFeedback.hidden = true;
+    els.usersModal.hidden = false;
+    setSidebarOpen(false);
+    await refreshUsersList();
+  }
+
+  async function refreshUsersList() {
+    try {
+      const data = await apiFetch("/api/admin/users");
+      renderUsersList(data.users || []);
+    } catch (err) {
+      els.usersError.textContent = err.message;
+      els.usersError.hidden = false;
+    }
+  }
+
+  function renderUsersList(users) {
+    const wrap = els.usersTableWrap;
+    wrap.innerHTML = "";
+    for (const u of users) {
+      const row = document.createElement("div");
+      row.className = "user-row";
+
+      const info = document.createElement("div");
+      info.className = "user-row-info";
+
+      const nameDiv = document.createElement("div");
+      nameDiv.className = "user-row-name";
+      nameDiv.textContent = u.username;
+      if (u.is_admin) {
+        const badge = document.createElement("span");
+        badge.className = "role-pill";
+        badge.textContent = "admin";
+        nameDiv.appendChild(badge);
+      }
+
+      const metaDiv = document.createElement("div");
+      metaDiv.className = "user-row-meta";
+      metaDiv.textContent = `${u.session_count} sesiones · creado ${formatDateShort(u.created_at)}`;
+
+      info.appendChild(nameDiv);
+      info.appendChild(metaDiv);
+
+      const actions = document.createElement("div");
+      actions.className = "user-row-actions";
+
+      const roleBtn = document.createElement("button");
+      roleBtn.type = "button";
+      roleBtn.className = "btn-mini";
+      roleBtn.textContent = u.is_admin ? "Quitar admin" : "Hacer admin";
+      roleBtn.addEventListener("click", async () => {
+        els.usersError.hidden = true;
+        els.usersFeedback.hidden = true;
+        try {
+          await apiFetch(`/api/admin/users/${u.id}`, {
+            method: "PATCH",
+            body: JSON.stringify({ is_admin: !u.is_admin }),
+          });
+          if (state.user && state.user.id === u.id) {
+            state.user.is_admin = !u.is_admin;
+            renderCurrentUser();
+          }
+          await refreshUsersList();
+        } catch (err) {
+          els.usersError.textContent = err.message;
+          els.usersError.hidden = false;
+        }
+      });
+
+      const resetBtn = document.createElement("button");
+      resetBtn.type = "button";
+      resetBtn.className = "btn-mini";
+      resetBtn.textContent = "Clave";
+      resetBtn.addEventListener("click", async () => {
+        const nextPw = window.prompt(
+          `Nueva contraseña para "${u.username}" (mínimo 6 caracteres):`
+        );
+        if (nextPw === null) return;
+        els.usersError.hidden = true;
+        els.usersFeedback.hidden = true;
+        try {
+          await apiFetch(`/api/admin/users/${u.id}`, {
+            method: "PATCH",
+            body: JSON.stringify({ password: nextPw }),
+          });
+          els.usersFeedback.textContent = `Contraseña actualizada para ${u.username}.`;
+          els.usersFeedback.hidden = false;
+        } catch (err) {
+          els.usersError.textContent = err.message;
+          els.usersError.hidden = false;
+        }
+      });
+
+      actions.appendChild(roleBtn);
+      actions.appendChild(resetBtn);
+
+      if (!state.user || state.user.id !== u.id) {
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "btn-mini danger";
+        delBtn.textContent = "Eliminar";
+        delBtn.addEventListener("click", async () => {
+          if (
+            !window.confirm(
+              `¿Eliminar al usuario "${u.username}" y todas sus sesiones?`
+            )
+          ) {
+            return;
+          }
+          els.usersError.hidden = true;
+          els.usersFeedback.hidden = true;
+          try {
+            await apiFetch(`/api/admin/users/${u.id}`, { method: "DELETE" });
+            els.usersFeedback.textContent = `Usuario ${u.username} eliminado.`;
+            els.usersFeedback.hidden = false;
+            await refreshUsersList();
+          } catch (err) {
+            els.usersError.textContent = err.message;
+            els.usersError.hidden = false;
+          }
+        });
+        actions.appendChild(delBtn);
+      }
+
+      row.appendChild(info);
+      row.appendChild(actions);
+      wrap.appendChild(row);
+    }
+  }
+
+  async function handleCreateUser(ev) {
+    ev.preventDefault();
+    els.usersError.hidden = true;
+    els.usersFeedback.hidden = true;
+    try {
+      const data = await apiFetch("/api/admin/users", {
+        method: "POST",
+        body: JSON.stringify({
+          username: els.newUserName.value.trim(),
+          password: els.newUserPass.value,
+          is_admin: els.newUserAdmin.checked,
+        }),
+      });
+      els.createUserForm.reset();
+      els.usersFeedback.textContent = `Usuario ${data.user.username} creado.`;
+      els.usersFeedback.hidden = false;
+      await refreshUsersList();
+    } catch (err) {
+      els.usersError.textContent = err.message;
+      els.usersError.hidden = false;
+    }
+  }
+
+  async function loadWorkspace() {
     await loadModels();
     try {
       await loadSessions();
@@ -858,6 +1206,29 @@
       showError(err.message);
     }
     els.messageInput.focus();
+  }
+
+  async function init() {
+    initTheme();
+    bindEvents();
+    try {
+      const status = await apiFetch("/api/auth/status");
+      if (status.setup_required) {
+        showAuthOverlay(true);
+        return;
+      }
+      if (!status.authenticated || !status.user) {
+        showAuthOverlay(false);
+        return;
+      }
+      state.user = status.user;
+      renderCurrentUser();
+      hideAuthOverlay();
+      await loadWorkspace();
+    } catch (err) {
+      showError(err.message);
+      showAuthOverlay(false);
+    }
   }
 
   init();

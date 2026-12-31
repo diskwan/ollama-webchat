@@ -7,14 +7,19 @@ Usa únicamente la librería estándar de Python 3 (sin pip ni dependencias exte
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
+import hashlib
+import hmac
 from http import HTTPStatus
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
 import mimetypes
 import os
 from pathlib import Path
+import re
+import secrets
 import signal
 import sqlite3
 import sys
@@ -32,6 +37,11 @@ DEFAULT_NUM_CTX = 8192
 DEFAULT_PORT = 8080
 DEFAULT_BIND = "0.0.0.0"
 DEFAULT_ALLOWED_CIDRS = "10.11.1.0/24,127.0.0.0/8,::1/128"
+
+SESSION_COOKIE_NAME = "ochat_session"
+SESSION_TTL_DAYS = 30
+PBKDF2_ITERATIONS = 200_000
+USERNAME_RE = re.compile(r"^[a-zA-Z0-9._-]{3,32}$")
 
 
 def get_ollama_host() -> str:
@@ -104,10 +114,67 @@ def now_str() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
+def expires_str(days: int = SESSION_TTL_DAYS) -> str:
+    return (datetime.now() + timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def normalize_username(raw: str) -> str:
+    return raw.strip().lower()
+
+
+def validate_username(raw: str) -> str:
+    username = normalize_username(raw)
+    if not USERNAME_RE.match(username):
+        raise ValueError(
+            "El usuario debe tener entre 3 y 32 caracteres (letras, números, '.', '_' o '-')."
+        )
+    return username
+
+
+def validate_password(raw: str) -> str:
+    if len(raw) < 6:
+        raise ValueError("La contraseña debe tener al menos 6 caracteres.")
+    if len(raw) > 200:
+        raise ValueError("La contraseña es demasiado larga.")
+    return raw
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt, PBKDF2_ITERATIONS
+    )
+    return f"pbkdf2_sha256${PBKDF2_ITERATIONS}${salt.hex()}${digest.hex()}"
+
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    try:
+        algo, iters_str, salt_hex, expected_hex = stored_hash.split("$", 3)
+        if algo != "pbkdf2_sha256":
+            return False
+        iterations = int(iters_str)
+        salt = bytes.fromhex(salt_hex)
+        expected = bytes.fromhex(expected_hex)
+    except (ValueError, TypeError):
+        return False
+    computed = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt, iterations
+    )
+    return hmac.compare_digest(computed, expected)
+
+
 class OllamaError(Exception):
     def __init__(self, message: str, status_code: int = 502) -> None:
         super().__init__(message)
         self.status_code = status_code
+
+
+@dataclass
+class User:
+    id: int
+    username: str
+    is_admin: bool
+    created_at: str
 
 
 @dataclass
@@ -119,6 +186,7 @@ class Session:
     num_ctx: int
     created_at: str
     updated_at: str
+    user_id: int | None = None
 
 
 @dataclass
@@ -155,14 +223,32 @@ class ChatStore:
                 value TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT UNIQUE NOT NULL,
+                password_hash TEXT NOT NULL,
+                is_admin INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS auth_tokens (
+                token TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            );
+
             CREATE TABLE IF NOT EXISTS sessions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT UNIQUE,
+                user_id INTEGER,
+                name TEXT,
                 model TEXT NOT NULL DEFAULT '',
                 system_prompt TEXT NOT NULL DEFAULT '',
                 num_ctx INTEGER NOT NULL DEFAULT 8192,
                 created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
             );
 
             CREATE TABLE IF NOT EXISTS messages (
@@ -178,11 +264,52 @@ class ChatStore:
                 ON messages(session_id, id);
             """
         )
+        # Migración automática si history.db fue creado antes del control de usuarios
+        cols = {
+            r["name"]
+            for r in self.conn.execute("PRAGMA table_info(sessions)").fetchall()
+        }
+        if "user_id" not in cols:
+            self.conn.execute(
+                "ALTER TABLE sessions ADD COLUMN user_id INTEGER REFERENCES users(id) ON DELETE CASCADE"
+            )
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id, updated_at)"
+        )
         self.conn.commit()
+
+        # Bootstrap opcional por variables de entorno si no existe ningún usuario
+        env_admin = os.environ.get("ADMIN_USER", "").strip()
+        env_pass = os.environ.get("ADMIN_PASSWORD", "")
+        if env_admin and env_pass and self.user_count() == 0:
+            try:
+                user = self.create_user(env_admin, env_pass, is_admin=True)
+                self.assign_orphan_sessions(user.id)
+                print(
+                    f"Usuario administrador inicial creado desde variables de entorno: {user.username}",
+                    flush=True,
+                )
+            except (ValueError, sqlite3.IntegrityError) as exc:
+                print(
+                    f"Aviso: no se pudo crear ADMIN_USER desde entorno: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
     def close(self) -> None:
         with self._lock:
             self.conn.close()
+
+    @staticmethod
+    def _row_to_user(row: sqlite3.Row | None) -> User | None:
+        if row is None:
+            return None
+        return User(
+            id=int(row["id"]),
+            username=row["username"],
+            is_admin=bool(row["is_admin"]),
+            created_at=row["created_at"],
+        )
 
     @staticmethod
     def _row_to_session(row: sqlite3.Row | None) -> Session | None:
@@ -196,6 +323,7 @@ class ChatStore:
             num_ctx=int(row["num_ctx"]),
             created_at=row["created_at"],
             updated_at=row["updated_at"],
+            user_id=int(row["user_id"]) if row["user_id"] is not None else None,
         )
 
     def get_config(self, key: str, default: str | None = None) -> str | None:
@@ -214,37 +342,265 @@ class ChatStore:
             )
             self.conn.commit()
 
-    def list_sessions(self) -> list[dict[str, object]]:
+    # --- Usuarios y autenticación ---
+
+    def user_count(self) -> int:
+        with self._lock:
+            row = self.conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()
+            return int(row["cnt"]) if row else 0
+
+    def admin_count(self) -> int:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT COUNT(*) AS cnt FROM users WHERE is_admin = 1"
+            ).fetchone()
+            return int(row["cnt"]) if row else 0
+
+    def get_user(self, user_id: int) -> User | None:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT id, username, is_admin, created_at FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+            return self._row_to_user(row)
+
+    def list_users(self) -> list[dict[str, object]]:
         with self._lock:
             rows = self.conn.execute(
                 """
                 SELECT
-                    s.id,
-                    s.name,
-                    s.model,
-                    s.system_prompt,
-                    s.num_ctx,
-                    s.created_at,
-                    s.updated_at,
-                    COUNT(m.id) AS message_count
-                FROM sessions s
-                LEFT JOIN messages m ON m.session_id = s.id
-                GROUP BY s.id
-                ORDER BY s.updated_at DESC, s.id DESC
+                    u.id,
+                    u.username,
+                    u.is_admin,
+                    u.created_at,
+                    COUNT(s.id) AS session_count
+                FROM users u
+                LEFT JOIN sessions s ON s.user_id = u.id
+                GROUP BY u.id
+                ORDER BY u.is_admin DESC, u.username ASC
                 """
             ).fetchall()
-            return [dict(r) for r in rows]
+            return [
+                {
+                    "id": int(r["id"]),
+                    "username": r["username"],
+                    "is_admin": bool(r["is_admin"]),
+                    "created_at": r["created_at"],
+                    "session_count": int(r["session_count"]),
+                }
+                for r in rows
+            ]
 
-    def get_session(self, session_id: int) -> Session | None:
+    def create_user(
+        self, username: str, password: str, *, is_admin: bool = False
+    ) -> User:
+        clean_user = validate_username(username)
+        validate_password(password)
+        pw_hash = hash_password(password)
+        ts = now_str()
+        with self._lock:
+            cur = self.conn.execute(
+                "INSERT INTO users (username, password_hash, is_admin, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                (clean_user, pw_hash, 1 if is_admin else 0, ts),
+            )
+            uid = int(cur.lastrowid)
+            self.conn.commit()
+            user = self.get_user(uid)
+            assert user is not None
+            return user
+
+    def authenticate_user(self, username: str, password: str) -> User | None:
+        clean_user = normalize_username(username)
+        if not clean_user or not password:
+            return None
         with self._lock:
             row = self.conn.execute(
-                "SELECT * FROM sessions WHERE id = ?", (session_id,)
+                "SELECT id, username, password_hash, is_admin, created_at "
+                "FROM users WHERE username = ?",
+                (clean_user,),
             ).fetchone()
+        if row is None:
+            return None
+        if not verify_password(password, row["password_hash"]):
+            return None
+        return self._row_to_user(row)
+
+    def verify_user_password(self, user_id: int, password: str) -> bool:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT password_hash FROM users WHERE id = ?", (user_id,)
+            ).fetchone()
+        if row is None:
+            return False
+        return verify_password(password, row["password_hash"])
+
+    def update_user_password(self, user_id: int, new_password: str) -> bool:
+        validate_password(new_password)
+        pw_hash = hash_password(new_password)
+        with self._lock:
+            cur = self.conn.execute(
+                "UPDATE users SET password_hash = ? WHERE id = ?",
+                (pw_hash, user_id),
+            )
+            self.conn.commit()
+            return cur.rowcount > 0
+
+    def update_user_admin(self, user_id: int, is_admin: bool) -> User | None:
+        with self._lock:
+            cur = self.conn.execute(
+                "UPDATE users SET is_admin = ? WHERE id = ?",
+                (1 if is_admin else 0, user_id),
+            )
+            self.conn.commit()
+            if cur.rowcount == 0:
+                return None
+            return self.get_user(user_id)
+
+    def delete_user(self, user_id: int) -> bool:
+        with self._lock:
+            cur = self.conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+            self.conn.commit()
+            return cur.rowcount > 0
+
+    def create_auth_token(self, user_id: int) -> str:
+        token = secrets.token_urlsafe(32)
+        with self._lock:
+            self.conn.execute(
+                "DELETE FROM auth_tokens WHERE expires_at <= ?", (now_str(),)
+            )
+            self.conn.execute(
+                "INSERT INTO auth_tokens (token, user_id, created_at, expires_at) "
+                "VALUES (?, ?, ?, ?)",
+                (token, user_id, now_str(), expires_str()),
+            )
+            self.conn.commit()
+        return token
+
+    def get_user_by_token(self, token: str) -> User | None:
+        if not token:
+            return None
+        with self._lock:
+            row = self.conn.execute(
+                """
+                SELECT u.id, u.username, u.is_admin, u.created_at, t.expires_at
+                FROM auth_tokens t
+                JOIN users u ON u.id = t.user_id
+                WHERE t.token = ?
+                """,
+                (token,),
+            ).fetchone()
+            if row is None:
+                return None
+            if row["expires_at"] <= now_str():
+                self.conn.execute("DELETE FROM auth_tokens WHERE token = ?", (token,))
+                self.conn.commit()
+                return None
+            return User(
+                id=int(row["id"]),
+                username=row["username"],
+                is_admin=bool(row["is_admin"]),
+                created_at=row["created_at"],
+            )
+
+    def delete_auth_token(self, token: str) -> None:
+        if not token:
+            return
+        with self._lock:
+            self.conn.execute("DELETE FROM auth_tokens WHERE token = ?", (token,))
+            self.conn.commit()
+
+    def revoke_user_tokens(self, user_id: int, keep_token: str | None = None) -> None:
+        with self._lock:
+            if keep_token:
+                self.conn.execute(
+                    "DELETE FROM auth_tokens WHERE user_id = ? AND token != ?",
+                    (user_id, keep_token),
+                )
+            else:
+                self.conn.execute(
+                    "DELETE FROM auth_tokens WHERE user_id = ?", (user_id,)
+                )
+            self.conn.commit()
+
+    def assign_orphan_sessions(self, user_id: int) -> None:
+        with self._lock:
+            self.conn.execute(
+                "UPDATE sessions SET user_id = ? WHERE user_id IS NULL", (user_id,)
+            )
+            self.conn.commit()
+
+    # --- Sesiones y mensajes por usuario ---
+
+    def _active_session_key(self, user_id: int | None) -> str:
+        return f"active_session_id:{user_id}" if user_id is not None else "active_session_id"
+
+    def get_active_session_id(self, user_id: int | None = None) -> str | None:
+        return self.get_config(self._active_session_key(user_id))
+
+    def list_sessions(self, user_id: int | None = None) -> list[dict[str, object]]:
+        with self._lock:
+            if user_id is not None:
+                rows = self.conn.execute(
+                    """
+                    SELECT
+                        s.id,
+                        s.user_id,
+                        s.name,
+                        s.model,
+                        s.system_prompt,
+                        s.num_ctx,
+                        s.created_at,
+                        s.updated_at,
+                        COUNT(m.id) AS message_count
+                    FROM sessions s
+                    LEFT JOIN messages m ON m.session_id = s.id
+                    WHERE s.user_id = ?
+                    GROUP BY s.id
+                    ORDER BY s.updated_at DESC, s.id DESC
+                    """,
+                    (user_id,),
+                ).fetchall()
+            else:
+                rows = self.conn.execute(
+                    """
+                    SELECT
+                        s.id,
+                        s.user_id,
+                        s.name,
+                        s.model,
+                        s.system_prompt,
+                        s.num_ctx,
+                        s.created_at,
+                        s.updated_at,
+                        COUNT(m.id) AS message_count
+                    FROM sessions s
+                    LEFT JOIN messages m ON m.session_id = s.id
+                    GROUP BY s.id
+                    ORDER BY s.updated_at DESC, s.id DESC
+                    """
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_session(
+        self, session_id: int, *, user_id: int | None = None
+    ) -> Session | None:
+        with self._lock:
+            if user_id is not None:
+                row = self.conn.execute(
+                    "SELECT * FROM sessions WHERE id = ? AND user_id = ?",
+                    (session_id, user_id),
+                ).fetchone()
+            else:
+                row = self.conn.execute(
+                    "SELECT * FROM sessions WHERE id = ?", (session_id,)
+                ).fetchone()
             return self._row_to_session(row)
 
     def create_session(
         self,
         *,
+        user_id: int | None = None,
         name: str | None = None,
         model: str = "",
         system_prompt: str | None = None,
@@ -257,19 +613,20 @@ class ChatStore:
             else system_prompt
         )
         ts = now_str()
+        key = self._active_session_key(user_id)
         with self._lock:
             cur = self.conn.execute(
                 """
-                INSERT INTO sessions (name, model, system_prompt, num_ctx, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO sessions (user_id, name, model, system_prompt, num_ctx, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (clean_name, model, sys_prompt, num_ctx, ts, ts),
+                (user_id, clean_name, model, sys_prompt, num_ctx, ts, ts),
             )
             session_id = int(cur.lastrowid)
             self.conn.execute(
-                "INSERT INTO config (key, value) VALUES ('active_session_id', ?) "
+                "INSERT INTO config (key, value) VALUES (?, ?) "
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                (str(session_id),),
+                (key, str(session_id)),
             )
             self.conn.commit()
             session = self.get_session(session_id)
@@ -280,6 +637,7 @@ class ChatStore:
         self,
         session_id: int,
         *,
+        user_id: int | None = None,
         name: str | None = None,
         update_name: bool = False,
         model: str | None = None,
@@ -304,27 +662,38 @@ class ChatStore:
             values.append(int(num_ctx))
 
         if not fields:
-            return self.get_session(session_id)
+            return self.get_session(session_id, user_id=user_id)
 
         fields.append("updated_at = ?")
         values.append(now_str())
         values.append(session_id)
 
+        where_sql = "id = ?"
+        if user_id is not None:
+            where_sql += " AND user_id = ?"
+            values.append(user_id)
+
         with self._lock:
             cur = self.conn.execute(
-                f"UPDATE sessions SET {', '.join(fields)} WHERE id = ?",
+                f"UPDATE sessions SET {', '.join(fields)} WHERE {where_sql}",
                 values,
             )
             self.conn.commit()
             if cur.rowcount == 0:
                 return None
-            return self.get_session(session_id)
+            return self.get_session(session_id, user_id=user_id)
 
-    def delete_session(self, session_id: int) -> bool:
+    def delete_session(self, session_id: int, *, user_id: int | None = None) -> bool:
         with self._lock:
-            cur = self.conn.execute(
-                "DELETE FROM sessions WHERE id = ?", (session_id,)
-            )
+            if user_id is not None:
+                cur = self.conn.execute(
+                    "DELETE FROM sessions WHERE id = ? AND user_id = ?",
+                    (session_id, user_id),
+                )
+            else:
+                cur = self.conn.execute(
+                    "DELETE FROM sessions WHERE id = ?", (session_id,)
+                )
             self.conn.commit()
             return cur.rowcount > 0
 
@@ -351,10 +720,16 @@ class ChatStore:
             ]
 
     def add_exchange(
-        self, session_id: int, user_content: str, assistant_content: str
+        self,
+        session_id: int,
+        user_content: str,
+        assistant_content: str,
+        *,
+        user_id: int | None = None,
     ) -> None:
         ts_user = now_str()
         ts_asst = now_str()
+        key = self._active_session_key(user_id)
         with self._lock:
             self.conn.execute(
                 "INSERT INTO messages (session_id, role, content, created_at) VALUES (?, 'user', ?, ?)",
@@ -369,9 +744,9 @@ class ChatStore:
                 (ts_asst, session_id),
             )
             self.conn.execute(
-                "INSERT INTO config (key, value) VALUES ('active_session_id', ?) "
+                "INSERT INTO config (key, value) VALUES (?, ?) "
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                (str(session_id),),
+                (key, str(session_id)),
             )
             self.conn.commit()
 
@@ -543,15 +918,74 @@ class OllamaWebHandler(BaseHTTPRequestHandler):
         return False
 
     def _send_json(
-        self, payload: object, status: int = HTTPStatus.OK
+        self,
+        payload: object,
+        status: int = HTTPStatus.OK,
+        *,
+        extra_headers: list[tuple[str, str]] | None = None,
     ) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if extra_headers:
+            for k, v in extra_headers:
+                self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
+
+    def _get_auth_token(self) -> str:
+        raw_cookie = self.headers.get("Cookie", "")
+        if not raw_cookie:
+            return ""
+        cookie = SimpleCookie()
+        try:
+            cookie.load(raw_cookie)
+        except Exception:
+            return ""
+        morsel = cookie.get(SESSION_COOKIE_NAME)
+        return morsel.value if morsel else ""
+
+    def _cookie_header(self, token: str, *, clear: bool = False) -> tuple[str, str]:
+        if clear:
+            return (
+                "Set-Cookie",
+                f"{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0",
+            )
+        max_age = SESSION_TTL_DAYS * 86400
+        return (
+            "Set-Cookie",
+            f"{SESSION_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}",
+        )
+
+    def _get_current_user(self) -> User | None:
+        token = self._get_auth_token()
+        if not token:
+            return None
+        return self.app.store.get_user_by_token(token)
+
+    def _require_user(self) -> User | None:
+        user = self._get_current_user()
+        if user is None:
+            self._send_json(
+                {"error": "Debes iniciar sesión para continuar."},
+                status=HTTPStatus.UNAUTHORIZED,
+            )
+            return None
+        return user
+
+    def _require_admin(self) -> User | None:
+        user = self._require_user()
+        if user is None:
+            return None
+        if not user.is_admin:
+            self._send_json(
+                {"error": "Se requieren permisos de administrador."},
+                status=HTTPStatus.FORBIDDEN,
+            )
+            return None
+        return user
 
     def _read_json_body(self) -> dict[str, object]:
         length_str = self.headers.get("Content-Length", "0")
@@ -591,7 +1025,7 @@ class OllamaWebHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(content)
 
-    def _parse_session_id(self, segment: str) -> int | None:
+    def _parse_int_id(self, segment: str) -> int | None:
         if segment.isdigit():
             return int(segment)
         return None
@@ -610,11 +1044,33 @@ class OllamaWebHandler(BaseHTTPRequestHandler):
                     "ollama_host": self.app.ollama.host,
                     "allowed_cidrs": self.app.allowed_cidrs_raw or "*",
                     "default_num_ctx": DEFAULT_NUM_CTX,
+                    "auth_enabled": True,
                 }
             )
             return
 
+        if path == "/api/auth/status":
+            setup_required = self.app.store.user_count() == 0
+            user = None if setup_required else self._get_current_user()
+            self._send_json(
+                {
+                    "setup_required": setup_required,
+                    "authenticated": user is not None,
+                    "user": asdict(user) if user else None,
+                }
+            )
+            return
+
+        if path == "/api/admin/users":
+            admin = self._require_admin()
+            if admin is None:
+                return
+            self._send_json({"users": self.app.store.list_users()})
+            return
+
         if path == "/api/models":
+            if self._require_user() is None:
+                return
             try:
                 models = self.app.ollama.list_models()
                 self._send_json(
@@ -637,21 +1093,27 @@ class OllamaWebHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/sessions":
+            user = self._require_user()
+            if user is None:
+                return
             self._send_json(
                 {
-                    "sessions": self.app.store.list_sessions(),
-                    "active_session_id": self.app.store.get_config("active_session_id"),
+                    "sessions": self.app.store.list_sessions(user.id),
+                    "active_session_id": self.app.store.get_active_session_id(user.id),
                 }
             )
             return
 
         parts = [p for p in path.split("/") if p]
         if len(parts) == 3 and parts[0] == "api" and parts[1] == "sessions":
-            sid = self._parse_session_id(parts[2])
+            user = self._require_user()
+            if user is None:
+                return
+            sid = self._parse_int_id(parts[2])
             if sid is None:
                 self._send_json({"error": "ID de sesión inválido"}, status=HTTPStatus.BAD_REQUEST)
                 return
-            session = self.app.store.get_session(sid)
+            session = self.app.store.get_session(sid, user_id=user.id)
             if session is None:
                 self._send_json({"error": "Sesión no encontrada"}, status=HTTPStatus.NOT_FOUND)
                 return
@@ -676,7 +1138,123 @@ class OllamaWebHandler(BaseHTTPRequestHandler):
         path = parsed.path
         parts = [p for p in path.split("/") if p]
 
+        # --- Rutas de autenticación ---
+        if path == "/api/auth/setup":
+            if self.app.store.user_count() > 0:
+                self._send_json(
+                    {"error": "La configuración inicial ya fue completada."},
+                    status=HTTPStatus.FORBIDDEN,
+                )
+                return
+            try:
+                body = self._read_json_body()
+                username = str(body.get("username") or "")
+                password = str(body.get("password") or "")
+                user = self.app.store.create_user(username, password, is_admin=True)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
+            except sqlite3.IntegrityError:
+                self._send_json({"error": "Ese nombre de usuario ya existe."}, status=HTTPStatus.CONFLICT)
+                return
+
+            self.app.store.assign_orphan_sessions(user.id)
+            token = self.app.store.create_auth_token(user.id)
+            self._send_json(
+                {"user": asdict(user)},
+                status=HTTPStatus.CREATED,
+                extra_headers=[self._cookie_header(token)],
+            )
+            return
+
+        if path == "/api/auth/login":
+            try:
+                body = self._read_json_body()
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
+            username = str(body.get("username") or "")
+            password = str(body.get("password") or "")
+            user = self.app.store.authenticate_user(username, password)
+            if user is None:
+                self._send_json(
+                    {"error": "Usuario o contraseña incorrectos."},
+                    status=HTTPStatus.UNAUTHORIZED,
+                )
+                return
+            token = self.app.store.create_auth_token(user.id)
+            self._send_json(
+                {"user": asdict(user)},
+                extra_headers=[self._cookie_header(token)],
+            )
+            return
+
+        if path == "/api/auth/logout":
+            token = self._get_auth_token()
+            if token:
+                self.app.store.delete_auth_token(token)
+            self._send_json(
+                {"ok": True},
+                extra_headers=[self._cookie_header("", clear=True)],
+            )
+            return
+
+        if path == "/api/auth/password":
+            user = self._require_user()
+            if user is None:
+                return
+            try:
+                body = self._read_json_body()
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
+            current_pw = str(body.get("current_password") or "")
+            new_pw = str(body.get("new_password") or "")
+            if not self.app.store.verify_user_password(user.id, current_pw):
+                self._send_json(
+                    {"error": "La contraseña actual es incorrecta."},
+                    status=HTTPStatus.UNAUTHORIZED,
+                )
+                return
+            try:
+                self.app.store.update_user_password(user.id, new_pw)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
+            self.app.store.revoke_user_tokens(user.id, keep_token=self._get_auth_token())
+            self._send_json({"ok": True})
+            return
+
+        # --- Administración de usuarios (solo admin) ---
+        if path == "/api/admin/users":
+            admin = self._require_admin()
+            if admin is None:
+                return
+            try:
+                body = self._read_json_body()
+                username = str(body.get("username") or "")
+                password = str(body.get("password") or "")
+                is_admin = bool(body.get("is_admin", False))
+                new_user = self.app.store.create_user(
+                    username, password, is_admin=is_admin
+                )
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
+            except sqlite3.IntegrityError:
+                self._send_json(
+                    {"error": "Ya existe un usuario con ese nombre."},
+                    status=HTTPStatus.CONFLICT,
+                )
+                return
+            self._send_json({"user": asdict(new_user)}, status=HTTPStatus.CREATED)
+            return
+
+        # --- Sesiones y chat ---
         if path == "/api/sessions":
+            user = self._require_user()
+            if user is None:
+                return
             try:
                 body = self._read_json_body()
             except ValueError as exc:
@@ -721,6 +1299,7 @@ class OllamaWebHandler(BaseHTTPRequestHandler):
 
             try:
                 session = self.app.store.create_session(
+                    user_id=user.id,
                     name=name,
                     model=model,
                     system_prompt=sys_prompt,
@@ -742,11 +1321,14 @@ class OllamaWebHandler(BaseHTTPRequestHandler):
             and parts[1] == "sessions"
             and parts[3] == "clear"
         ):
-            sid = self._parse_session_id(parts[2])
+            user = self._require_user()
+            if user is None:
+                return
+            sid = self._parse_int_id(parts[2])
             if sid is None:
                 self._send_json({"error": "ID de sesión inválido"}, status=HTTPStatus.BAD_REQUEST)
                 return
-            if self.app.store.get_session(sid) is None:
+            if self.app.store.get_session(sid, user_id=user.id) is None:
                 self._send_json({"error": "Sesión no encontrada"}, status=HTTPStatus.NOT_FOUND)
                 return
             removed = self.app.store.clear_messages(sid)
@@ -759,11 +1341,14 @@ class OllamaWebHandler(BaseHTTPRequestHandler):
             and parts[1] == "sessions"
             and parts[3] == "chat"
         ):
-            sid = self._parse_session_id(parts[2])
+            user = self._require_user()
+            if user is None:
+                return
+            sid = self._parse_int_id(parts[2])
             if sid is None:
                 self._send_json({"error": "ID de sesión inválido"}, status=HTTPStatus.BAD_REQUEST)
                 return
-            self._handle_chat_stream(sid)
+            self._handle_chat_stream(sid, user)
             return
 
         self._send_json({"error": "Ruta no encontrada"}, status=HTTPStatus.NOT_FOUND)
@@ -774,11 +1359,59 @@ class OllamaWebHandler(BaseHTTPRequestHandler):
 
         parsed = urllib.parse.urlparse(self.path)
         parts = [p for p in parsed.path.split("/") if p]
+
+        # --- Administración de usuarios ---
+        if len(parts) == 4 and parts[0] == "api" and parts[1] == "admin" and parts[2] == "users":
+            admin = self._require_admin()
+            if admin is None:
+                return
+            uid = self._parse_int_id(parts[3])
+            if uid is None:
+                self._send_json({"error": "ID de usuario inválido"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            target = self.app.store.get_user(uid)
+            if target is None:
+                self._send_json({"error": "Usuario no encontrado"}, status=HTTPStatus.NOT_FOUND)
+                return
+            try:
+                body = self._read_json_body()
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
+
+            if "password" in body and body["password"] is not None and str(body["password"]) != "":
+                try:
+                    self.app.store.update_user_password(uid, str(body["password"]))
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                keep = self._get_auth_token() if uid == admin.id else None
+                self.app.store.revoke_user_tokens(uid, keep_token=keep)
+
+            if "is_admin" in body:
+                want_admin = bool(body["is_admin"])
+                if not want_admin and target.is_admin and self.app.store.admin_count() <= 1:
+                    self._send_json(
+                        {"error": "Debe quedar al menos un administrador activo."},
+                        status=HTTPStatus.BAD_REQUEST,
+                    )
+                    return
+                self.app.store.update_user_admin(uid, want_admin)
+
+            updated_user = self.app.store.get_user(uid)
+            assert updated_user is not None
+            self._send_json({"user": asdict(updated_user)})
+            return
+
         if len(parts) != 3 or parts[0] != "api" or parts[1] != "sessions":
             self._send_json({"error": "Ruta no encontrada"}, status=HTTPStatus.NOT_FOUND)
             return
 
-        sid = self._parse_session_id(parts[2])
+        user = self._require_user()
+        if user is None:
+            return
+
+        sid = self._parse_int_id(parts[2])
         if sid is None:
             self._send_json({"error": "ID de sesión inválido"}, status=HTTPStatus.BAD_REQUEST)
             return
@@ -818,6 +1451,7 @@ class OllamaWebHandler(BaseHTTPRequestHandler):
         try:
             updated = self.app.store.update_session(
                 sid,
+                user_id=user.id,
                 name=name_val if isinstance(name_val, str) else None,
                 update_name=update_name,
                 model=model_val,
@@ -843,16 +1477,41 @@ class OllamaWebHandler(BaseHTTPRequestHandler):
 
         parsed = urllib.parse.urlparse(self.path)
         parts = [p for p in parsed.path.split("/") if p]
+
+        if len(parts) == 4 and parts[0] == "api" and parts[1] == "admin" and parts[2] == "users":
+            admin = self._require_admin()
+            if admin is None:
+                return
+            uid = self._parse_int_id(parts[3])
+            if uid is None:
+                self._send_json({"error": "ID de usuario inválido"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            if uid == admin.id:
+                self._send_json(
+                    {"error": "No puedes eliminar tu propia cuenta de administrador."},
+                    status=HTTPStatus.BAD_REQUEST,
+                )
+                return
+            if not self.app.store.delete_user(uid):
+                self._send_json({"error": "Usuario no encontrado"}, status=HTTPStatus.NOT_FOUND)
+                return
+            self._send_json({"deleted": uid})
+            return
+
         if len(parts) != 3 or parts[0] != "api" or parts[1] != "sessions":
             self._send_json({"error": "Ruta no encontrada"}, status=HTTPStatus.NOT_FOUND)
             return
 
-        sid = self._parse_session_id(parts[2])
+        user = self._require_user()
+        if user is None:
+            return
+
+        sid = self._parse_int_id(parts[2])
         if sid is None:
             self._send_json({"error": "ID de sesión inválido"}, status=HTTPStatus.BAD_REQUEST)
             return
 
-        if not self.app.store.delete_session(sid):
+        if not self.app.store.delete_session(sid, user_id=user.id):
             self._send_json({"error": "Sesión no encontrada"}, status=HTTPStatus.NOT_FOUND)
             return
 
@@ -863,8 +1522,8 @@ class OllamaWebHandler(BaseHTTPRequestHandler):
         self.wfile.write(payload.encode("utf-8"))
         self.wfile.flush()
 
-    def _handle_chat_stream(self, session_id: int) -> None:
-        session = self.app.store.get_session(session_id)
+    def _handle_chat_stream(self, session_id: int, user: User) -> None:
+        session = self.app.store.get_session(session_id, user_id=user.id)
         if session is None:
             self._send_json({"error": "Sesión no encontrada"}, status=HTTPStatus.NOT_FOUND)
             return
@@ -904,7 +1563,7 @@ class OllamaWebHandler(BaseHTTPRequestHandler):
             return
 
         if model != session.model:
-            updated = self.app.store.update_session(session.id, model=model)
+            updated = self.app.store.update_session(session.id, user_id=user.id, model=model)
             if updated is not None:
                 session = updated
 
@@ -961,20 +1620,20 @@ class OllamaWebHandler(BaseHTTPRequestHandler):
 
         full_reply = "".join(chunks)
         if full_reply:
-            self.app.store.add_exchange(session.id, content, full_reply)
+            self.app.store.add_exchange(session.id, content, full_reply, user_id=user.id)
             # Autonombrar sesiones sin nombre usando el inicio del primer mensaje
             if not session.name and len(history) == 0:
                 auto_title = " ".join(content.splitlines()[0].split())[:42].strip()
                 if auto_title:
                     try:
                         self.app.store.update_session(
-                            session.id, name=auto_title, update_name=True
+                            session.id, user_id=user.id, name=auto_title, update_name=True
                         )
                     except sqlite3.IntegrityError:
                         pass
 
         if not client_disconnected:
-            refreshed = self.app.store.get_session(session.id)
+            refreshed = self.app.store.get_session(session.id, user_id=user.id)
             try:
                 self._write_sse(
                     "done",

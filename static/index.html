@@ -42,15 +42,46 @@
       <nav id="session-list" class="session-list" aria-label="Lista de sesiones"></nav>
 
       <footer class="sidebar-footer">
-        <div id="ollama-status" class="status-row" title="Estado del servidor Ollama">
-          <span id="status-dot" class="status-dot"></span>
-          <span id="status-text" class="status-text">Conectando a Ollama...</span>
+        <div class="sidebar-footer-user">
+          <div class="user-badge">
+            <span id="current-username" class="user-name">...</span>
+            <span id="current-user-role" class="role-pill" hidden>admin</span>
+          </div>
+          <div class="user-actions">
+            <button id="manage-users-btn" class="icon-btn" type="button" title="Administrar usuarios" aria-label="Administrar usuarios" hidden>
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/>
+                <circle cx="9" cy="7" r="4"/>
+                <path d="M23 21v-2a4 4 0 0 0-3-3.87"/>
+                <path d="M16 3.13a4 4 0 0 1 0 7.75"/>
+              </svg>
+            </button>
+            <button id="change-password-btn" class="icon-btn" type="button" title="Cambiar mi contraseña" aria-label="Cambiar mi contraseña">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+                <rect x="3" y="11" width="18" height="11" rx="2" ry="2"/>
+                <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
+              </svg>
+            </button>
+            <button id="logout-btn" class="icon-btn danger" type="button" title="Cerrar sesión" aria-label="Cerrar sesión">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>
+                <polyline points="16 17 21 12 16 7"/>
+                <line x1="21" y1="12" x2="9" y2="12"/>
+              </svg>
+            </button>
+          </div>
         </div>
-        <button id="theme-toggle-btn" class="icon-btn" type="button" title="Cambiar tema claro/oscuro" aria-label="Cambiar tema">
-          <svg id="theme-icon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
-          </svg>
-        </button>
+        <div class="sidebar-footer-status">
+          <div id="ollama-status" class="status-row" title="Estado del servidor Ollama">
+            <span id="status-dot" class="status-dot"></span>
+            <span id="status-text" class="status-text">Conectando a Ollama...</span>
+          </div>
+          <button id="theme-toggle-btn" class="icon-btn" type="button" title="Cambiar tema claro/oscuro" aria-label="Cambiar tema">
+            <svg id="theme-icon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+            </svg>
+          </button>
+        </div>
       </footer>
     </aside>
 
@@ -183,6 +214,99 @@
         </form>
       </footer>
     </main>
+  </div>
+
+  <!-- Pantalla de inicio de sesión / configuración inicial -->
+  <div id="auth-overlay" class="auth-overlay" hidden>
+    <div class="auth-card">
+      <div class="auth-brand">
+        <span class="brand-mark" aria-hidden="true">o</span>
+        <div>
+          <h2 id="auth-title" class="auth-title">Iniciar sesión</h2>
+          <p id="auth-subtitle" class="auth-subtitle">Accede a tus conversaciones privadas en Ollama LAN.</p>
+        </div>
+      </div>
+
+      <form id="auth-form" class="auth-form" autocomplete="on">
+        <div class="field-group">
+          <label for="auth-username" class="field-label">Usuario</label>
+          <input id="auth-username" class="input-control" type="text" name="username" required minlength="3" maxlength="32" autocomplete="username" placeholder="ej: admin">
+        </div>
+        <div class="field-group">
+          <label for="auth-password" class="field-label">Contraseña</label>
+          <input id="auth-password" class="input-control" type="password" name="password" required minlength="6" autocomplete="current-password" placeholder="Mínimo 6 caracteres">
+        </div>
+        <div id="auth-confirm-group" class="field-group" hidden>
+          <label for="auth-password-confirm" class="field-label">Confirmar contraseña</label>
+          <input id="auth-password-confirm" class="input-control" type="password" name="password_confirm" minlength="6" autocomplete="new-password" placeholder="Repite la contraseña">
+        </div>
+
+        <div id="auth-error" class="form-error" role="alert" hidden></div>
+
+        <button id="auth-submit-btn" class="btn-primary full-width" type="submit">Entrar</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Cambiar contraseña -->
+  <div id="password-modal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="password-modal-title">
+      <div class="modal-header">
+        <h2 id="password-modal-title" class="modal-title">Cambiar contraseña</h2>
+        <button id="close-password-modal" class="icon-btn" type="button" aria-label="Cerrar">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M18 6L6 18M6 6l12 12"/>
+          </svg>
+        </button>
+      </div>
+      <form id="password-form" class="modal-body">
+        <div class="field-group">
+          <label for="current-pw-input" class="field-label">Contraseña actual</label>
+          <input id="current-pw-input" class="input-control" type="password" required autocomplete="current-password">
+        </div>
+        <div class="field-group">
+          <label for="new-pw-input" class="field-label">Nueva contraseña</label>
+          <input id="new-pw-input" class="input-control" type="password" required minlength="6" autocomplete="new-password">
+        </div>
+        <div class="field-group">
+          <label for="confirm-pw-input" class="field-label">Confirmar nueva contraseña</label>
+          <input id="confirm-pw-input" class="input-control" type="password" required minlength="6" autocomplete="new-password">
+        </div>
+        <div id="password-error" class="form-error" role="alert" hidden></div>
+        <div id="password-success" class="form-success" role="status" hidden></div>
+        <div class="modal-footer">
+          <button type="submit" class="btn-primary">Guardar contraseña</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Administrar usuarios (solo admin) -->
+  <div id="users-modal" class="modal-backdrop" hidden>
+    <div class="modal-card modal-wide" role="dialog" aria-modal="true" aria-labelledby="users-modal-title">
+      <div class="modal-header">
+        <h2 id="users-modal-title" class="modal-title">Administrar usuarios</h2>
+        <button id="close-users-modal" class="icon-btn" type="button" aria-label="Cerrar">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M18 6L6 18M6 6l12 12"/>
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <form id="create-user-form" class="create-user-row">
+          <input id="new-user-name" class="input-control" type="text" required minlength="3" maxlength="32" placeholder="Nuevo usuario">
+          <input id="new-user-pass" class="input-control" type="password" required minlength="6" placeholder="Contraseña (mín. 6)">
+          <label class="checkbox-label">
+            <input id="new-user-admin" type="checkbox">
+            <span>Admin</span>
+          </label>
+          <button type="submit" class="btn-primary">Crear</button>
+        </form>
+        <div id="users-error" class="form-error" role="alert" hidden></div>
+        <div id="users-feedback" class="form-success" role="status" hidden></div>
+        <div id="users-table-wrap" class="users-list"></div>
+      </div>
+    </div>
   </div>
 
   <script src="/static/app.js"></script>
