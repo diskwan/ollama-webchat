@@ -1329,17 +1329,27 @@ class OllamaWebHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _get_auth_token(self) -> str:
+    def _get_auth_tokens(self) -> list[str]:
         raw_cookie = self.headers.get("Cookie", "")
         if not raw_cookie:
-            return ""
-        cookie = SimpleCookie()
-        try:
-            cookie.load(raw_cookie)
-        except Exception:
-            return ""
-        morsel = cookie.get(SESSION_COOKIE_NAME)
-        return morsel.value if morsel else ""
+            return []
+        tokens: list[str] = []
+        prefix = f"{SESSION_COOKIE_NAME}="
+        for part in raw_cookie.split(";"):
+            item = part.strip()
+            if not item.startswith(prefix):
+                continue
+            val = item[len(prefix):].strip().strip('"')
+            if val and val not in tokens:
+                tokens.append(val)
+        return tokens
+
+    def _get_auth_token(self) -> str:
+        for token in self._get_auth_tokens():
+            if self.app.store.get_user_by_token(token) is not None:
+                return token
+        tokens = self._get_auth_tokens()
+        return tokens[0] if tokens else ""
 
     def _cookie_path(self) -> str:
         env_path = os.environ.get("COOKIE_PATH", "").strip()
@@ -1355,9 +1365,11 @@ class OllamaWebHandler(BaseHTTPRequestHandler):
                 return prefix
         return "/"
 
-    def _cookie_header(self, token: str, *, clear: bool = False) -> tuple[str, str]:
+    def _cookie_header(
+        self, token: str, *, clear: bool = False, path_override: str | None = None
+    ) -> tuple[str, str]:
         secure_attr = "; Secure" if self._is_https_request() else ""
-        path = self._cookie_path()
+        path = path_override if path_override is not None else self._cookie_path()
         if clear:
             return (
                 "Set-Cookie",
@@ -1369,11 +1381,20 @@ class OllamaWebHandler(BaseHTTPRequestHandler):
             f"{SESSION_COOKIE_NAME}={token}; Path={path}; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure_attr}",
         )
 
+    def _cookie_headers(self, token: str, *, clear: bool = False) -> list[tuple[str, str]]:
+        path = self._cookie_path()
+        headers = [self._cookie_header(token, clear=clear, path_override=path)]
+        # Limpia cualquier cookie antigua heredada en Path=/ para evitar duplicados
+        if path != "/":
+            headers.append(self._cookie_header("", clear=True, path_override="/"))
+        return headers
+
     def _get_current_user(self) -> User | None:
-        token = self._get_auth_token()
-        if not token:
-            return None
-        return self.app.store.get_user_by_token(token)
+        for token in self._get_auth_tokens():
+            user = self.app.store.get_user_by_token(token)
+            if user is not None:
+                return user
+        return None
 
     def _require_user(self) -> User | None:
         user = self._get_current_user()
@@ -1584,7 +1605,7 @@ class OllamaWebHandler(BaseHTTPRequestHandler):
             self._send_json(
                 {"user": asdict(user)},
                 status=HTTPStatus.CREATED,
-                extra_headers=[self._cookie_header(token)],
+                extra_headers=self._cookie_headers(token),
             )
             return
 
@@ -1622,17 +1643,16 @@ class OllamaWebHandler(BaseHTTPRequestHandler):
             token = self.app.store.create_auth_token(user.id)
             self._send_json(
                 {"user": asdict(user)},
-                extra_headers=[self._cookie_header(token)],
+                extra_headers=self._cookie_headers(token),
             )
             return
 
         if path == "/api/auth/logout":
-            token = self._get_auth_token()
-            if token:
+            for token in self._get_auth_tokens():
                 self.app.store.delete_auth_token(token)
             self._send_json(
                 {"ok": True},
-                extra_headers=[self._cookie_header("", clear=True)],
+                extra_headers=self._cookie_headers("", clear=True),
             )
             return
 
