@@ -1229,3 +1229,63 @@ button {
     align-items: flex-start;
   }
 }
+
+/* Think / NoThink Toggle */
+.composer-footer {
+  margin-top: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.composer-footer .composer-hint {
+  margin-top: 0;
+  text-align: right;
+}
+
+.think-toggle {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  gap: 2px;
+}
+
+.think-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 6px;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.think-btn:hover:not(.active) {
+  color: var(--text-primary);
+  background: var(--bg-surface-hover);
+}
+
+.think-btn.active {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+:root[data-theme="dark"] .think-btn.active {
+  color: #0d1f1d;
+}
+
+@media (max-width: 640px) {
+  .composer-footer {
+    justify-content: center;
+  }
+
+  .composer-footer .composer-hint {
+    text-align: center;
+  }
+}

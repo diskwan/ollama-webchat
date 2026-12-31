@@ -14,6 +14,7 @@
     abortController: null,
     attachment: null,
     searchQuery: "",
+    thinkEnabled: false,
   };
 
   const els = {
@@ -58,6 +59,8 @@
     attachmentBar: document.getElementById("attachment-bar"),
     attachmentName: document.getElementById("attachment-name"),
     removeAttachmentBtn: document.getElementById("remove-attachment-btn"),
+    nothinkBtn: document.getElementById("nothink-btn"),
+    thinkBtn: document.getElementById("think-btn"),
     authOverlay: document.getElementById("auth-overlay"),
     authTitle: document.getElementById("auth-title"),
     authSubtitle: document.getElementById("auth-subtitle"),
@@ -698,6 +701,7 @@
         body: JSON.stringify({
           content: combined,
           model: els.modelSelect.value || state.activeSession.model || "",
+          think: state.thinkEnabled,
         }),
         signal: controller.signal,
       });
@@ -887,6 +891,9 @@
     });
 
     // --- Auth & User Management ---
+    els.nothinkBtn.addEventListener("click", () => setThinkMode(false));
+    els.thinkBtn.addEventListener("click", () => setThinkMode(true));
+
     els.authForm.addEventListener("submit", handleAuthSubmit);
     els.logoutBtn.addEventListener("click", handleLogout);
 
@@ -1208,8 +1215,18 @@
     els.messageInput.focus();
   }
 
+  function setThinkMode(enabled) {
+    state.thinkEnabled = Boolean(enabled);
+    els.nothinkBtn.classList.toggle("active", !state.thinkEnabled);
+    els.nothinkBtn.setAttribute("aria-pressed", String(!state.thinkEnabled));
+    els.thinkBtn.classList.toggle("active", state.thinkEnabled);
+    els.thinkBtn.setAttribute("aria-pressed", String(state.thinkEnabled));
+    localStorage.setItem("ochat_think", state.thinkEnabled ? "1" : "0");
+  }
+
   async function init() {
     initTheme();
+    setThinkMode(localStorage.getItem("ochat_think") === "1");
     bindEvents();
     try {
       const status = await apiFetch("api/auth/status");

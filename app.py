@@ -1734,11 +1734,16 @@ class OllamaWebHandler(BaseHTTPRequestHandler):
             payload_messages.append({"role": msg.role, "content": msg.content})
         payload_messages.append({"role": "user", "content": content})
 
+        think_override: bool | None = None
+        if "think" in body and body["think"] is not None:
+            think_override = bool(body["think"])
+
         # Abrimos stream antes de enviar encabezados SSE si falla la conexión inicial
         stream_gen = self.app.ollama.chat_stream(
             model=session.model,
             messages=payload_messages,
             num_ctx=session.num_ctx,
+            think=think_override,
         )
 
         first_token: str | None = None
