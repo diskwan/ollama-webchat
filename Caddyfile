@@ -1,0 +1,35 @@
+# Caddyfile para servir ochat-web por HTTPS en la red local 10.11.1.0/24
+#
+# Reemplaza "fedora.local" por el dominio/hostname que uses en tu red (ej: fedora, fedora.lan).
+# "tls internal" crea automáticamente una CA local tipo Let's Encrypt y renueva el certificado.
+# Si tienes un dominio público con DNS API, cambia "tls internal" por tu bloque de DNS challenge.
+
+{
+	# Desactiva la redirección HTTP -> HTTPS si prefieres bloquear totalmente el puerto 80.
+	# Para bloquear HTTP por completo, además cierra el puerto 80/tcp en firewalld.
+	auto_https disable_redirects
+}
+
+https://fedora, https://fedora.local {
+	tls internal
+
+	# Segunda barrera: solo permitir tráfico desde tu LAN 10.11.1.0/24 y localhost
+	@blocked not remote_ip 10.11.1.0/24 127.0.0.0/8 ::1/128
+	respond @blocked "Acceso denegado" 403
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "same-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		-Server
+	}
+
+	reverse_proxy 127.0.0.1:8080 {
+		# Deshabilita buffering para que el streaming SSE llegue token a token
+		flush_interval -1
+		header_up X-Forwarded-Proto https
+		header_up X-Forwarded-For {remote_host}
+	}
+}

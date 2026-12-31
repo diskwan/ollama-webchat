@@ -24,6 +24,7 @@ import signal
 import sqlite3
 import sys
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -875,6 +876,44 @@ class OllamaClient:
                     break
 
 
+class LoginRateLimiter:
+    """Limita intentos fallidos de login por IP para frenar fuerza bruta."""
+
+    def __init__(self, max_attempts: int = 5, window_seconds: int = 60) -> None:
+        self.max_attempts = max_attempts
+        self.window_seconds = window_seconds
+        self._lock = threading.Lock()
+        self._failures: dict[str, list[float]] = {}
+
+    def _prune(self, ip: str, now: float) -> list[float]:
+        cutoff = now - self.window_seconds
+        recent = [ts for ts in self._failures.get(ip, []) if ts > cutoff]
+        if recent:
+            self._failures[ip] = recent
+        else:
+            self._failures.pop(ip, None)
+        return recent
+
+    def retry_after(self, ip: str) -> int:
+        now = time.monotonic()
+        with self._lock:
+            recent = self._prune(ip, now)
+            if len(recent) >= self.max_attempts:
+                return max(1, int(self.window_seconds - (now - recent[0])))
+        return 0
+
+    def record_failure(self, ip: str) -> None:
+        now = time.monotonic()
+        with self._lock:
+            recent = self._prune(ip, now)
+            recent.append(now)
+            self._failures[ip] = recent
+
+    def reset(self, ip: str) -> None:
+        with self._lock:
+            self._failures.pop(ip, None)
+
+
 class AppContext:
     def __init__(
         self,
@@ -887,6 +926,7 @@ class AppContext:
         self.ollama = ollama
         self.allowed_networks = allowed_networks
         self.allowed_cidrs_raw = allowed_cidrs_raw
+        self.login_limiter = LoginRateLimiter()
 
 
 class OllamaWebHandler(BaseHTTPRequestHandler):
@@ -901,6 +941,41 @@ class OllamaWebHandler(BaseHTTPRequestHandler):
         sys.stderr.write(
             f"[{now_str()}] {self.client_address[0]} - {format % args}\n"
         )
+
+    def _is_loopback_peer(self) -> bool:
+        return self.client_address[0] in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+
+    def _client_ip_for_limits(self) -> str:
+        if self._is_loopback_peer():
+            fwd = self.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+            if fwd:
+                return fwd
+        return self.client_address[0]
+
+    def _is_https_request(self) -> bool:
+        forced = os.environ.get("COOKIE_SECURE", "").strip().lower()
+        if forced in ("1", "true", "yes"):
+            return True
+        if self._is_loopback_peer():
+            proto = self.headers.get("X-Forwarded-Proto", "").strip().lower()
+            if proto == "https":
+                return True
+        return False
+
+    def _add_security_headers(self) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "same-origin")
+        self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+            "script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'",
+        )
+        if self._is_https_request():
+            self.send_header(
+                "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
+            )
 
     def _check_access(self) -> bool:
         client_ip = self.client_address[0]
@@ -929,6 +1004,7 @@ class OllamaWebHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self._add_security_headers()
         if extra_headers:
             for k, v in extra_headers:
                 self.send_header(k, v)
@@ -948,15 +1024,16 @@ class OllamaWebHandler(BaseHTTPRequestHandler):
         return morsel.value if morsel else ""
 
     def _cookie_header(self, token: str, *, clear: bool = False) -> tuple[str, str]:
+        secure_attr = "; Secure" if self._is_https_request() else ""
         if clear:
             return (
                 "Set-Cookie",
-                f"{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0",
+                f"{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure_attr}",
             )
         max_age = SESSION_TTL_DAYS * 86400
         return (
             "Set-Cookie",
-            f"{SESSION_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}",
+            f"{SESSION_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure_attr}",
         )
 
     def _get_current_user(self) -> User | None:
@@ -1022,6 +1099,7 @@ class OllamaWebHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(content)))
         self.send_header("Cache-Control", "no-cache")
+        self._add_security_headers()
         self.end_headers()
         self.wfile.write(content)
 
@@ -1168,6 +1246,20 @@ class OllamaWebHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/auth/login":
+            client_ip = self._client_ip_for_limits()
+            wait_secs = self.app.login_limiter.retry_after(client_ip)
+            if wait_secs > 0:
+                self._send_json(
+                    {
+                        "error": (
+                            f"Demasiados intentos fallidos. Espera {wait_secs} segundos "
+                            "antes de volver a intentarlo."
+                        )
+                    },
+                    status=HTTPStatus.TOO_MANY_REQUESTS,
+                    extra_headers=[("Retry-After", str(wait_secs))],
+                )
+                return
             try:
                 body = self._read_json_body()
             except ValueError as exc:
@@ -1177,11 +1269,13 @@ class OllamaWebHandler(BaseHTTPRequestHandler):
             password = str(body.get("password") or "")
             user = self.app.store.authenticate_user(username, password)
             if user is None:
+                self.app.login_limiter.record_failure(client_ip)
                 self._send_json(
                     {"error": "Usuario o contraseña incorrectos."},
                     status=HTTPStatus.UNAUTHORIZED,
                 )
                 return
+            self.app.login_limiter.reset(client_ip)
             token = self.app.store.create_auth_token(user.id)
             self._send_json(
                 {"user": asdict(user)},
