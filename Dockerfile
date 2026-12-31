@@ -2,7 +2,7 @@ FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    BIND_HOST=0.0.0.0 \
+    BIND_HOST=127.0.0.1 \
     PORT=8080 \
     OLLAMA_HOST=http://127.0.0.1:11434 \
     OCHAT_DATA_DIR=/data \
@@ -13,7 +13,12 @@ WORKDIR /app
 COPY app.py /app/app.py
 COPY static /app/static
 
-RUN mkdir -p /data /config && chmod 777 /data
+RUN groupadd --gid 10001 ochat \
+    && useradd --uid 10001 --gid 10001 --no-create-home --shell /sbin/nologin ochat \
+    && mkdir -p /data /config \
+    && chown -R ochat:ochat /app /data /config
+
+USER ochat
 
 EXPOSE 8080
 
