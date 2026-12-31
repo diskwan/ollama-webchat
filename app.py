@@ -810,42 +810,92 @@ class OllamaClient:
         models = data.get("models", [])
         return models if isinstance(models, list) else []
 
-    def chat_stream(
+    @staticmethod
+    def _think_enabled() -> bool:
+        raw = os.environ.get("OLLAMA_THINK", "0").strip().lower()
+        return raw in ("1", "true", "yes", "on")
+
+    def _open_chat_request(
         self,
         *,
         model: str,
         messages: list[dict[str, str]],
-        num_ctx: int = DEFAULT_NUM_CTX,
+        num_ctx: int,
+        include_think_flag: bool,
+        think: bool,
     ):
         url = f"{self.host}/api/chat"
-        payload = {
+        payload: dict[str, object] = {
             "model": model,
             "messages": messages,
             "stream": True,
             "options": {"num_ctx": int(num_ctx)},
         }
+        if include_think_flag:
+            payload["think"] = think
         req = urllib.request.Request(
             url,
             data=json.dumps(payload).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="POST",
         )
+        return urllib.request.urlopen(req, timeout=300)
+
+    def chat_stream(
+        self,
+        *,
+        model: str,
+        messages: list[dict[str, str]],
+        num_ctx: int = DEFAULT_NUM_CTX,
+        think: bool | None = None,
+    ):
+        use_think = self._think_enabled() if think is None else think
         try:
-            resp = urllib.request.urlopen(req, timeout=300)
+            resp = self._open_chat_request(
+                model=model,
+                messages=messages,
+                num_ctx=num_ctx,
+                include_think_flag=True,
+                think=use_think,
+            )
         except urllib.error.HTTPError as exc:
             detail = self._extract_error(exc.read())
             lower = detail.lower()
-            if exc.code == 404 or "not found" in lower or "try pulling" in lower:
+            # Algunos modelos/versiones de Ollama devuelven 400 si no soportan `think`
+            if exc.code == 400 and "think" in lower:
+                try:
+                    resp = self._open_chat_request(
+                        model=model,
+                        messages=messages,
+                        num_ctx=num_ctx,
+                        include_think_flag=False,
+                        think=use_think,
+                    )
+                except urllib.error.HTTPError as retry_exc:
+                    retry_detail = self._extract_error(retry_exc.read())
+                    raise OllamaError(
+                        f"Error HTTP {retry_exc.code} desde Ollama: {retry_detail or retry_exc.reason}",
+                        status_code=502,
+                    ) from retry_exc
+                except (urllib.error.URLError, TimeoutError, OSError) as retry_exc:
+                    reason = getattr(retry_exc, "reason", retry_exc)
+                    raise OllamaError(
+                        f"No se pudo conectar con Ollama en {self.host} ({reason}). "
+                        "Verifica que Ollama esté corriendo.",
+                        status_code=503,
+                    ) from retry_exc
+            elif exc.code == 404 or "not found" in lower or "try pulling" in lower:
                 raise OllamaError(
                     f"El modelo '{model}' no existe en Ollama"
                     f"{f' ({detail})' if detail else ''}. "
                     f"Descárgalo con: ollama pull {model}",
                     status_code=404,
                 ) from exc
-            raise OllamaError(
-                f"Error HTTP {exc.code} desde Ollama: {detail or exc.reason}",
-                status_code=502,
-            ) from exc
+            else:
+                raise OllamaError(
+                    f"Error HTTP {exc.code} desde Ollama: {detail or exc.reason}",
+                    status_code=502,
+                ) from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             reason = getattr(exc, "reason", exc)
             raise OllamaError(
