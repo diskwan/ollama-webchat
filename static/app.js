@@ -700,7 +700,45 @@
     setStreamingUI(true);
 
     let fullReply = "";
+    let fullThinking = "";
+    let thinkingDetails = null;
+    let thinkingSummary = null;
+    let thinkingBody = null;
+    let answerBody = null;
     let failed = false;
+
+    const ensureThinkingBox = () => {
+      if (thinkingDetails) return;
+      assistantEl.bubble.innerHTML = "";
+      thinkingDetails = document.createElement("details");
+      thinkingDetails.className = "thinking-box is-thinking";
+      thinkingDetails.open = true;
+
+      thinkingSummary = document.createElement("summary");
+      thinkingSummary.className = "thinking-summary";
+      thinkingSummary.textContent = "Razonando…";
+
+      thinkingBody = document.createElement("div");
+      thinkingBody.className = "thinking-content";
+
+      thinkingDetails.appendChild(thinkingSummary);
+      thinkingDetails.appendChild(thinkingBody);
+
+      answerBody = document.createElement("div");
+      answerBody.className = "answer-body";
+
+      assistantEl.bubble.appendChild(thinkingDetails);
+      assistantEl.bubble.appendChild(answerBody);
+    };
+
+    const finishThinkingPhase = () => {
+      if (!thinkingDetails || !thinkingDetails.classList.contains("is-thinking")) {
+        return;
+      }
+      thinkingDetails.classList.remove("is-thinking");
+      thinkingSummary.textContent = "Ver razonamiento";
+      thinkingDetails.open = false;
+    };
 
     try {
       const resp = await fetch(`api/sessions/${state.activeSession.id}/chat`, {
@@ -752,12 +790,23 @@
             continue;
           }
 
-          if (eventName === "token" && payload.text) {
+          if (eventName === "thinking" && payload.text) {
+            ensureThinkingBox();
+            fullThinking += payload.text;
+            thinkingBody.textContent = fullThinking;
+            thinkingBody.scrollTop = thinkingBody.scrollHeight;
+            scrollToBottom();
+          } else if (eventName === "token" && payload.text) {
             fullReply += payload.text;
-            assistantEl.bubble.innerHTML = renderMarkdown(fullReply);
+            if (thinkingDetails) {
+              finishThinkingPhase();
+              answerBody.innerHTML = renderMarkdown(fullReply);
+            } else {
+              assistantEl.bubble.innerHTML = renderMarkdown(fullReply);
+            }
             scrollToBottom();
           } else if (eventName === "error") {
-            throw new Error(payload.error || "Error durante el streaming de Ollama");
+            throw new Error(payload.error || "Error durante el streaming");
           } else if (eventName === "done" && payload.session) {
             state.activeSession = payload.session;
           }
@@ -765,8 +814,10 @@
       }
     } catch (err) {
       if (err.name === "AbortError") {
+        finishThinkingPhase();
         if (!fullReply) {
-          assistantEl.bubble.innerHTML = "<em>Generación detenida.</em>";
+          const target = answerBody || assistantEl.bubble;
+          target.innerHTML = "<em>Generación detenida.</em>";
         }
       } else {
         failed = true;
@@ -776,6 +827,7 @@
         showError(err.message);
       }
     } finally {
+      finishThinkingPhase();
       assistantEl.bubble.classList.remove("streaming-cursor");
       state.abortController = null;
       setStreamingUI(false);
@@ -783,8 +835,17 @@
     }
 
     if (!failed && fullReply) {
-      await selectSession(state.activeSession.id);
-      await refreshSessionListOnly();
+      if (fullThinking) {
+        state.messages.push(
+          { role: "user", content: combined },
+          { role: "assistant", content: fullReply }
+        );
+        renderSessionHeader();
+        await refreshSessionListOnly();
+      } else {
+        await selectSession(state.activeSession.id);
+        await refreshSessionListOnly();
+      }
     }
   }
 

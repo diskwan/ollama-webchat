@@ -919,9 +919,12 @@ class OllamaClient:
                     raise OllamaError(err_text, status_code=code)
                 msg = chunk.get("message")
                 if isinstance(msg, dict):
+                    thinking = msg.get("thinking")
+                    if thinking:
+                        yield ("thinking", str(thinking))
                     content = msg.get("content")
                     if content:
-                        yield str(content)
+                        yield ("token", str(content))
                 if chunk.get("done"):
                     break
 
@@ -1060,8 +1063,15 @@ class GeminiClient:
             payload["systemInstruction"] = {
                 "parts": [{"text": "\n\n".join(system_parts)}]
             }
-        if include_thinking_cfg and not think:
-            payload["generationConfig"] = {"thinkingConfig": {"thinkingBudget": 0}}
+        if include_thinking_cfg:
+            if think:
+                payload["generationConfig"] = {
+                    "thinkingConfig": {"includeThoughts": True}
+                }
+            else:
+                payload["generationConfig"] = {
+                    "thinkingConfig": {"thinkingBudget": 0}
+                }
         return payload
 
     def _open_stream(
@@ -1098,7 +1108,7 @@ class GeminiClient:
             )
 
         model_id = model.removeprefix("gemini:").removeprefix("models/").strip()
-        include_cfg = not think
+        include_cfg = True
         payload = self._build_payload(
             messages=messages,
             include_thinking_cfg=include_cfg,
@@ -1113,7 +1123,11 @@ class GeminiClient:
             if (
                 exc.code == 400
                 and include_cfg
-                and ("thinking" in lower or "budget" in lower)
+                and (
+                    "thinking" in lower
+                    or "budget" in lower
+                    or "thought" in lower
+                )
             ):
                 retry_payload = self._build_payload(
                     messages=messages,
@@ -1185,11 +1199,13 @@ class GeminiClient:
                 for part in parts:
                     if not isinstance(part, dict):
                         continue
-                    if part.get("thought") is True:
-                        continue
                     text = part.get("text")
-                    if text:
-                        yield str(text)
+                    if not text:
+                        continue
+                    if part.get("thought") is True:
+                        yield ("thinking", str(text))
+                    else:
+                        yield ("token", str(text))
 
 
 class LoginRateLimiter:
@@ -2056,11 +2072,11 @@ class OllamaWebHandler(BaseHTTPRequestHandler):
                 think=think_override,
             )
 
-        first_token: str | None = None
+        first_event: tuple[str, str] | None = None
         try:
-            first_token = next(stream_gen)
+            first_event = next(stream_gen)
         except StopIteration:
-            first_token = ""
+            first_event = None
         except OllamaError as exc:
             self._send_json({"error": str(exc)}, status=exc.status_code)
             return
@@ -2077,12 +2093,19 @@ class OllamaWebHandler(BaseHTTPRequestHandler):
         chunks: list[str] = []
         client_disconnected = False
         try:
-            if first_token:
-                chunks.append(first_token)
-                self._write_sse("token", {"text": first_token})
-            for token in stream_gen:
-                chunks.append(token)
-                self._write_sse("token", {"text": token})
+            if first_event is not None:
+                kind, text = first_event
+                if kind == "thinking":
+                    self._write_sse("thinking", {"text": text})
+                elif text:
+                    chunks.append(text)
+                    self._write_sse("token", {"text": text})
+            for kind, text in stream_gen:
+                if kind == "thinking":
+                    self._write_sse("thinking", {"text": text})
+                elif text:
+                    chunks.append(text)
+                    self._write_sse("token", {"text": text})
         except (BrokenPipeError, ConnectionResetError):
             client_disconnected = True
         except OllamaError as exc:
