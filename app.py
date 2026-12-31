@@ -926,6 +926,272 @@ class OllamaClient:
                     break
 
 
+GEMINI_DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+GEMINI_FALLBACK_MODELS = (
+    "gemini-2.5-flash",
+    "gemini-2.5-pro",
+    "gemini-2.5-flash-lite",
+)
+
+
+class GeminiClient:
+    """Cliente minimalista para la API oficial de Google Gemini usando urllib."""
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        *,
+        base_url: str | None = None,
+        models_override: str | None = None,
+    ) -> None:
+        self.api_key = (
+            os.environ.get("GEMINI_API_KEY", "") if api_key is None else api_key
+        ).strip()
+        self.base_url = (
+            base_url
+            or os.environ.get("GEMINI_BASE_URL", GEMINI_DEFAULT_BASE_URL)
+        ).rstrip("/")
+        self._models_override = (
+            os.environ.get("GEMINI_MODELS", "")
+            if models_override is None
+            else models_override
+        ).strip()
+
+    def is_configured(self) -> bool:
+        return bool(self.api_key)
+
+    @staticmethod
+    def _extract_error(raw: bytes) -> str:
+        text = raw.decode("utf-8", errors="replace").strip()
+        if not text:
+            return ""
+        try:
+            data = json.loads(text)
+            if isinstance(data, dict):
+                err = data.get("error")
+                if isinstance(err, dict) and err.get("message"):
+                    return str(err["message"])
+                if err:
+                    return str(err)
+        except json.JSONDecodeError:
+            pass
+        return text
+
+    def list_models(self, timeout: float = 8.0) -> list[dict[str, object]]:
+        if not self.is_configured():
+            return []
+
+        if self._models_override:
+            names = [
+                item.strip().removeprefix("models/").removeprefix("gemini:")
+                for item in self._models_override.split(",")
+                if item.strip()
+            ]
+            return [
+                {"name": f"gemini:{name}", "provider": "gemini"}
+                for name in names
+            ]
+
+        url = f"{self.base_url}/models?pageSize=100"
+        req = urllib.request.Request(
+            url,
+            headers={"x-goog-api-key": self.api_key},
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        except Exception:
+            return [
+                {"name": f"gemini:{name}", "provider": "gemini"}
+                for name in GEMINI_FALLBACK_MODELS
+            ]
+
+        raw_models = data.get("models", [])
+        skip_markers = ("embedding", "imagen", "veo", "tts", "audio", "aqa", "robotics")
+        found: list[str] = []
+        if isinstance(raw_models, list):
+            for item in raw_models:
+                if not isinstance(item, dict):
+                    continue
+                methods = item.get("supportedGenerationMethods") or []
+                if "generateContent" not in methods:
+                    continue
+                full_name = str(item.get("name") or "")
+                model_id = full_name.removeprefix("models/")
+                lower = model_id.lower()
+                if not lower.startswith("gemini-"):
+                    continue
+                if any(marker in lower for marker in skip_markers):
+                    continue
+                found.append(model_id)
+
+        if not found:
+            found = list(GEMINI_FALLBACK_MODELS)
+
+        # Priorizar flash/pro principales al inicio
+        priority = {name: idx for idx, name in enumerate(GEMINI_FALLBACK_MODELS)}
+        found = sorted(set(found), key=lambda m: (priority.get(m, 999), m))
+        return [{"name": f"gemini:{m}", "provider": "gemini"} for m in found]
+
+    def _build_payload(
+        self,
+        *,
+        messages: list[dict[str, str]],
+        include_thinking_cfg: bool,
+        think: bool,
+    ) -> dict[str, object]:
+        system_parts: list[str] = []
+        contents: list[dict[str, object]] = []
+        for msg in messages:
+            role = msg.get("role", "")
+            text = msg.get("content", "")
+            if not text:
+                continue
+            if role == "system":
+                system_parts.append(text)
+            elif role == "assistant":
+                contents.append({"role": "model", "parts": [{"text": text}]})
+            else:
+                contents.append({"role": "user", "parts": [{"text": text}]})
+
+        payload: dict[str, object] = {"contents": contents}
+        if system_parts:
+            payload["systemInstruction"] = {
+                "parts": [{"text": "\n\n".join(system_parts)}]
+            }
+        if include_thinking_cfg and not think:
+            payload["generationConfig"] = {"thinkingConfig": {"thinkingBudget": 0}}
+        return payload
+
+    def _open_stream(
+        self,
+        *,
+        model_id: str,
+        payload: dict[str, object],
+    ):
+        safe_model = urllib.parse.quote(model_id, safe=".-_")
+        url = f"{self.base_url}/models/{safe_model}:streamGenerateContent?alt=sse"
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": self.api_key,
+            },
+            method="POST",
+        )
+        return urllib.request.urlopen(req, timeout=180)
+
+    def chat_stream(
+        self,
+        *,
+        model: str,
+        messages: list[dict[str, str]],
+        think: bool = False,
+    ):
+        if not self.is_configured():
+            raise OllamaError(
+                "Gemini no está configurado en el servidor. "
+                "Define la variable de entorno GEMINI_API_KEY en el contenedor.",
+                status_code=503,
+            )
+
+        model_id = model.removeprefix("gemini:").removeprefix("models/").strip()
+        include_cfg = not think
+        payload = self._build_payload(
+            messages=messages,
+            include_thinking_cfg=include_cfg,
+            think=think,
+        )
+
+        try:
+            resp = self._open_stream(model_id=model_id, payload=payload)
+        except urllib.error.HTTPError as exc:
+            detail = self._extract_error(exc.read())
+            lower = detail.lower()
+            if (
+                exc.code == 400
+                and include_cfg
+                and ("thinking" in lower or "budget" in lower)
+            ):
+                retry_payload = self._build_payload(
+                    messages=messages,
+                    include_thinking_cfg=False,
+                    think=think,
+                )
+                try:
+                    resp = self._open_stream(model_id=model_id, payload=retry_payload)
+                except urllib.error.HTTPError as retry_exc:
+                    r_detail = self._extract_error(retry_exc.read())
+                    raise OllamaError(
+                        f"Error de Gemini (HTTP {retry_exc.code}): {r_detail or retry_exc.reason}",
+                        status_code=502,
+                    ) from retry_exc
+                except (urllib.error.URLError, TimeoutError, OSError) as retry_exc:
+                    reason = getattr(retry_exc, "reason", retry_exc)
+                    raise OllamaError(
+                        f"No se pudo conectar con la API de Gemini ({reason}).",
+                        status_code=503,
+                    ) from retry_exc
+            elif exc.code in (401, 403):
+                raise OllamaError(
+                    "La clave GEMINI_API_KEY no es válida o no tiene permisos.",
+                    status_code=502,
+                ) from exc
+            elif exc.code == 404:
+                raise OllamaError(
+                    f"El modelo '{model_id}' no existe en Gemini ({detail or 'HTTP 404'}).",
+                    status_code=404,
+                ) from exc
+            elif exc.code == 429:
+                raise OllamaError(
+                    f"Se alcanzó el límite de cuota/velocidad de Gemini ({detail or 'HTTP 429'}).",
+                    status_code=429,
+                ) from exc
+            else:
+                raise OllamaError(
+                    f"Error de Gemini (HTTP {exc.code}): {detail or exc.reason}",
+                    status_code=502,
+                ) from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            reason = getattr(exc, "reason", exc)
+            raise OllamaError(
+                f"No se pudo conectar con la API de Gemini ({reason}).",
+                status_code=503,
+            ) from exc
+
+        with resp:
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line or not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if not data_str or data_str == "[DONE]":
+                    continue
+                try:
+                    chunk = json.loads(data_str)
+                except json.JSONDecodeError:
+                    continue
+                if "error" in chunk:
+                    err_obj = chunk["error"]
+                    msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
+                    raise OllamaError(f"Error de Gemini: {msg}", status_code=502)
+                candidates = chunk.get("candidates") or []
+                if not candidates or not isinstance(candidates, list):
+                    continue
+                content = candidates[0].get("content") or {}
+                parts = content.get("parts") or []
+                for part in parts:
+                    if not isinstance(part, dict):
+                        continue
+                    if part.get("thought") is True:
+                        continue
+                    text = part.get("text")
+                    if text:
+                        yield str(text)
+
+
 class LoginRateLimiter:
     """Limita intentos fallidos de login por IP para frenar fuerza bruta."""
 
@@ -971,9 +1237,11 @@ class AppContext:
         ollama: OllamaClient,
         allowed_networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network],
         allowed_cidrs_raw: str,
+        gemini: GeminiClient | None = None,
     ) -> None:
         self.store = store
         self.ollama = ollama
+        self.gemini = gemini or GeminiClient()
         self.allowed_networks = allowed_networks
         self.allowed_cidrs_raw = allowed_cidrs_raw
         self.login_limiter = LoginRateLimiter()
@@ -1214,25 +1482,35 @@ class OllamaWebHandler(BaseHTTPRequestHandler):
         if path == "/api/models":
             if self._require_user() is None:
                 return
+            ollama_models: list[dict[str, object]] = []
+            ollama_online = False
+            ollama_error = ""
             try:
-                models = self.app.ollama.list_models()
-                self._send_json(
-                    {
-                        "online": True,
-                        "host": self.app.ollama.host,
-                        "models": models,
-                    }
-                )
+                ollama_models = self.app.ollama.list_models()
+                ollama_online = True
             except OllamaError as exc:
-                self._send_json(
-                    {
-                        "online": False,
-                        "host": self.app.ollama.host,
-                        "models": [],
-                        "error": str(exc),
-                    },
-                    status=exc.status_code,
-                )
+                ollama_error = str(exc)
+
+            gemini_configured = self.app.gemini.is_configured()
+            gemini_models = self.app.gemini.list_models() if gemini_configured else []
+            combined = list(ollama_models) + list(gemini_models)
+            any_online = ollama_online or bool(gemini_models)
+
+            payload: dict[str, object] = {
+                "online": any_online,
+                "ollama_online": ollama_online,
+                "gemini_configured": gemini_configured,
+                "gemini_online": bool(gemini_models),
+                "host": self.app.ollama.host,
+                "models": combined,
+            }
+            if ollama_error and not gemini_models:
+                payload["error"] = ollama_error
+                self._send_json(payload, status=503)
+                return
+            if ollama_error:
+                payload["ollama_error"] = ollama_error
+            self._send_json(payload)
             return
 
         if path == "/api/sessions":
@@ -1739,12 +2017,24 @@ class OllamaWebHandler(BaseHTTPRequestHandler):
             think_override = bool(body["think"])
 
         # Abrimos stream antes de enviar encabezados SSE si falla la conexión inicial
-        stream_gen = self.app.ollama.chat_stream(
-            model=session.model,
-            messages=payload_messages,
-            num_ctx=session.num_ctx,
-            think=think_override,
-        )
+        if session.model.startswith("gemini:"):
+            use_gemini_think = (
+                think_override
+                if think_override is not None
+                else OllamaClient._think_enabled()
+            )
+            stream_gen = self.app.gemini.chat_stream(
+                model=session.model,
+                messages=payload_messages,
+                think=use_gemini_think,
+            )
+        else:
+            stream_gen = self.app.ollama.chat_stream(
+                model=session.model,
+                messages=payload_messages,
+                num_ctx=session.num_ctx,
+                think=think_override,
+            )
 
         first_token: str | None = None
         try:
@@ -1817,6 +2107,7 @@ def create_server(
     db_path: Path | None = None,
     ollama_host: str | None = None,
     allowed_cidrs: str | None = None,
+    gemini: GeminiClient | None = None,
 ) -> ThreadingHTTPServer:
     host = bind_host or os.environ.get("BIND_HOST", DEFAULT_BIND)
     listen_port = port if port is not None else int(os.environ.get("PORT", str(DEFAULT_PORT)))
@@ -1829,11 +2120,13 @@ def create_server(
 
     store = ChatStore(db_path=db_path)
     ollama = OllamaClient(host=ollama_host)
+    gemini_client = gemini if gemini is not None else GeminiClient()
     ctx = AppContext(
         store=store,
         ollama=ollama,
         allowed_networks=networks,
         allowed_cidrs_raw=raw_cidrs,
+        gemini=gemini_client,
     )
 
     server = ThreadingHTTPServer((host, listen_port), OllamaWebHandler)
@@ -1846,9 +2139,11 @@ def main() -> int:
     server = create_server()
     host, port = server.server_address
     ctx: AppContext = server.app_ctx  # type: ignore[attr-defined]
+    gemini_status = "configurado" if ctx.gemini.is_configured() else "desactivado (sin GEMINI_API_KEY)"
     print(
         f"ochat-web escuchando en http://{host}:{port}\n"
         f"  Ollama:        {ctx.ollama.host}\n"
+        f"  Gemini API:    {gemini_status}\n"
         f"  SQLite DB:     {ctx.store.db_path}\n"
         f"  Redes (CIDR):  {ctx.allowed_cidrs_raw or 'todas (*)'}",
         flush=True,

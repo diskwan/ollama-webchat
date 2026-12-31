@@ -479,14 +479,22 @@
       state.ollamaOnline = Boolean(data.online);
       state.ollamaHost = data.host || "";
       state.models = Array.isArray(data.models) ? data.models : [];
+      const ollamaCount = state.models.filter((m) => m.provider !== "gemini").length;
+      const geminiCount = state.models.filter((m) => m.provider === "gemini").length;
       els.statusDot.className = "status-dot online";
-      els.statusText.textContent = `Ollama activo (${state.models.length} modelos)`;
+      if (data.ollama_online && geminiCount > 0) {
+        els.statusText.textContent = `Ollama (${ollamaCount}) + Gemini (${geminiCount})`;
+      } else if (geminiCount > 0) {
+        els.statusText.textContent = `Gemini activo (${geminiCount} modelos)`;
+      } else {
+        els.statusText.textContent = `Ollama activo (${ollamaCount} modelos)`;
+      }
       clearError();
     } catch (err) {
       state.ollamaOnline = false;
       state.models = [];
       els.statusDot.className = "status-dot offline";
-      els.statusText.textContent = "Ollama sin conexión";
+      els.statusText.textContent = "Sin conexión a modelos";
       showError(err.message);
     }
     renderModels();
