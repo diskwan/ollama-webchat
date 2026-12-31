@@ -246,7 +246,7 @@
     });
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
-      if (resp.status === 401 && !url.startsWith("/api/auth/")) {
+      if (resp.status === 401 && !url.startsWith("api/auth/")) {
         state.user = null;
         renderCurrentUser();
         showAuthOverlay(false);
@@ -472,7 +472,7 @@
 
   async function loadModels() {
     try {
-      const data = await apiFetch("/api/models");
+      const data = await apiFetch("api/models");
       state.ollamaOnline = Boolean(data.online);
       state.ollamaHost = data.host || "";
       state.models = Array.isArray(data.models) ? data.models : [];
@@ -490,19 +490,19 @@
   }
 
   async function loadSessions(preferSessionId = null) {
-    const data = await apiFetch("/api/sessions");
+    const data = await apiFetch("api/sessions");
     state.sessions = data.sessions || [];
     const activeFromServer = data.active_session_id ? Number(data.active_session_id) : null;
     const targetId = preferSessionId || (state.activeSession && state.activeSession.id) || activeFromServer;
 
     if (!state.sessions.length) {
-      const created = await apiFetch("/api/sessions", {
+      const created = await apiFetch("api/sessions", {
         method: "POST",
         body: JSON.stringify({ model: els.modelSelect.value || "" }),
       });
       state.activeSession = created.session;
       state.messages = [];
-      const again = await apiFetch("/api/sessions");
+      const again = await apiFetch("api/sessions");
       state.sessions = again.sessions || [];
       renderSessions();
       renderSessionHeader();
@@ -515,7 +515,7 @@
   }
 
   async function selectSession(sessionId) {
-    const data = await apiFetch(`/api/sessions/${sessionId}`);
+    const data = await apiFetch(`api/sessions/${sessionId}`);
     state.activeSession = data.session;
     state.messages = data.messages || [];
     renderSessions();
@@ -527,7 +527,7 @@
     if (state.streaming) return;
     clearError();
     const currentModel = els.modelSelect.value || (state.models[0] && state.models[0].name) || "";
-    const created = await apiFetch("/api/sessions", {
+    const created = await apiFetch("api/sessions", {
       method: "POST",
       body: JSON.stringify({
         model: currentModel,
@@ -543,7 +543,7 @@
     if (state.streaming) return;
     if (!window.confirm("¿Eliminar esta sesión y todo su historial?")) return;
     try {
-      await apiFetch(`/api/sessions/${sessionId}`, { method: "DELETE" });
+      await apiFetch(`api/sessions/${sessionId}`, { method: "DELETE" });
       if (state.activeSession && state.activeSession.id === sessionId) {
         state.activeSession = null;
       }
@@ -561,7 +561,7 @@
     const trimmed = next.trim();
     if (!trimmed) return;
     try {
-      const data = await apiFetch(`/api/sessions/${state.activeSession.id}`, {
+      const data = await apiFetch(`api/sessions/${state.activeSession.id}`, {
         method: "PATCH",
         body: JSON.stringify({ name: trimmed }),
       });
@@ -574,7 +574,7 @@
   }
 
   async function refreshSessionListOnly() {
-    const data = await apiFetch("/api/sessions");
+    const data = await apiFetch("api/sessions");
     state.sessions = data.sessions || [];
     renderSessions();
   }
@@ -587,7 +587,7 @@
       return;
     }
     try {
-      const data = await apiFetch(`/api/sessions/${state.activeSession.id}`, {
+      const data = await apiFetch(`api/sessions/${state.activeSession.id}`, {
         method: "PATCH",
         body: JSON.stringify({
           system_prompt: els.systemPromptInput.value,
@@ -609,7 +609,7 @@
       return;
     }
     try {
-      await apiFetch(`/api/sessions/${state.activeSession.id}/clear`, { method: "POST" });
+      await apiFetch(`api/sessions/${state.activeSession.id}/clear`, { method: "POST" });
       state.messages = [];
       renderMessages();
       await refreshSessionListOnly();
@@ -692,7 +692,7 @@
     let failed = false;
 
     try {
-      const resp = await fetch(`/api/sessions/${state.activeSession.id}/chat`, {
+      const resp = await fetch(`api/sessions/${state.activeSession.id}/chat`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -805,7 +805,7 @@
     els.modelSelect.addEventListener("change", async () => {
       if (!state.activeSession || state.streaming) return;
       try {
-        const data = await apiFetch(`/api/sessions/${state.activeSession.id}`, {
+        const data = await apiFetch(`api/sessions/${state.activeSession.id}`, {
           method: "PATCH",
           body: JSON.stringify({ model: els.modelSelect.value }),
         });
@@ -970,7 +970,7 @@
       }
     }
 
-    const endpoint = state.setupRequired ? "/api/auth/setup" : "/api/auth/login";
+    const endpoint = state.setupRequired ? "api/auth/setup" : "api/auth/login";
     try {
       const data = await apiFetch(endpoint, {
         method: "POST",
@@ -992,7 +992,7 @@
       state.abortController.abort();
     }
     try {
-      await apiFetch("/api/auth/logout", { method: "POST" });
+      await apiFetch("api/auth/logout", { method: "POST" });
     } catch {
       // Ignore network error on logout
     }
@@ -1027,7 +1027,7 @@
       return;
     }
     try {
-      await apiFetch("/api/auth/password", {
+      await apiFetch("api/auth/password", {
         method: "POST",
         body: JSON.stringify({
           current_password: els.currentPwInput.value,
@@ -1053,7 +1053,7 @@
 
   async function refreshUsersList() {
     try {
-      const data = await apiFetch("/api/admin/users");
+      const data = await apiFetch("api/admin/users");
       renderUsersList(data.users || []);
     } catch (err) {
       els.usersError.textContent = err.message;
@@ -1099,7 +1099,7 @@
         els.usersError.hidden = true;
         els.usersFeedback.hidden = true;
         try {
-          await apiFetch(`/api/admin/users/${u.id}`, {
+          await apiFetch(`api/admin/users/${u.id}`, {
             method: "PATCH",
             body: JSON.stringify({ is_admin: !u.is_admin }),
           });
@@ -1126,7 +1126,7 @@
         els.usersError.hidden = true;
         els.usersFeedback.hidden = true;
         try {
-          await apiFetch(`/api/admin/users/${u.id}`, {
+          await apiFetch(`api/admin/users/${u.id}`, {
             method: "PATCH",
             body: JSON.stringify({ password: nextPw }),
           });
@@ -1157,7 +1157,7 @@
           els.usersError.hidden = true;
           els.usersFeedback.hidden = true;
           try {
-            await apiFetch(`/api/admin/users/${u.id}`, { method: "DELETE" });
+            await apiFetch(`api/admin/users/${u.id}`, { method: "DELETE" });
             els.usersFeedback.textContent = `Usuario ${u.username} eliminado.`;
             els.usersFeedback.hidden = false;
             await refreshUsersList();
@@ -1180,7 +1180,7 @@
     els.usersError.hidden = true;
     els.usersFeedback.hidden = true;
     try {
-      const data = await apiFetch("/api/admin/users", {
+      const data = await apiFetch("api/admin/users", {
         method: "POST",
         body: JSON.stringify({
           username: els.newUserName.value.trim(),
@@ -1212,7 +1212,7 @@
     initTheme();
     bindEvents();
     try {
-      const status = await apiFetch("/api/auth/status");
+      const status = await apiFetch("api/auth/status");
       if (status.setup_required) {
         showAuthOverlay(true);
         return;

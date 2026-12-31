@@ -1,19 +1,21 @@
-# Caddyfile para servir ochat-web por HTTPS en la red local 10.11.1.0/24
+# Caddyfile multi-sitio para tu servidor Fedora (red 10.11.1.0/24)
 #
-# Reemplaza "fedora.local" por el dominio/hostname que uses en tu red (ej: fedora, fedora.lan).
-# "tls internal" crea automáticamente una CA local tipo Let's Encrypt y renueva el certificado.
-# Si tienes un dominio público con DNS API, cambia "tls internal" por tu bloque de DNS challenge.
+# Caddy ya funciona como proxy inverso + balanceador de carga + HTTPS (CA local).
+# No necesitas instalar Nginx ni HAProxy adicional.
+#
+# Servicios activos:
+#   - https://fedora/         -> Portal / raíz libre para futuros sitios
+#   - https://fedora/ochat/   -> ochat-web (Ollama LAN) en 127.0.0.1:8080
 
 {
-	# Desactiva la redirección HTTP -> HTTPS si prefieres bloquear totalmente el puerto 80.
-	# Para bloquear HTTP por completo, además cierra el puerto 80/tcp en firewalld.
+	# Desactiva redirección HTTP -> HTTPS para que HTTP quede totalmente cerrado en el firewall.
 	auto_https disable_redirects
 }
 
 https://fedora, https://fedora.local {
 	tls internal
 
-	# Segunda barrera: solo permitir tráfico desde tu LAN 10.11.1.0/24 y localhost
+	# Solo permitir tráfico desde tu LAN 10.11.1.0/24 y localhost
 	@blocked not remote_ip 10.11.1.0/24 127.0.0.0/8 ::1/128
 	respond @blocked "Acceso denegado" 403
 
@@ -26,10 +28,41 @@ https://fedora, https://fedora.local {
 		-Server
 	}
 
-	reverse_proxy 127.0.0.1:8080 {
-		# Deshabilita buffering para que el streaming SSE llegue token a token
-		flush_interval -1
-		header_up X-Forwarded-Proto https
-		header_up X-Forwarded-For {remote_host}
+	# --- Sitio 1: ochat-web en /ochat/ ---
+	redir /ochat /ochat/ 308
+	handle_path /ochat/* {
+		reverse_proxy 127.0.0.1:8080 {
+			flush_interval -1
+			header_up X-Forwarded-Proto https
+			header_up X-Forwarded-For {remote_host}
+			header_up X-Forwarded-Prefix /ochat
+		}
+	}
+
+	# --- Ejemplo futuro sitio 2 (descomenta cuando agregues otra app) ---
+	# redir /miapp /miapp/ 308
+	# handle_path /miapp/* {
+	# 	reverse_proxy 127.0.0.1:9000 {
+	# 		header_up X-Forwarded-Proto https
+	# 		header_up X-Forwarded-For {remote_host}
+	# 		header_up X-Forwarded-Prefix /miapp
+	# 	}
+	# }
+
+	# --- Ejemplo futuro balanceo de carga entre varias instancias ---
+	# redir /api2 /api2/ 308
+	# handle_path /api2/* {
+	# 	reverse_proxy 127.0.0.1:9001 127.0.0.1:9002 {
+	# 		lb_policy round_robin
+	# 		health_uri /health
+	# 		header_up X-Forwarded-Proto https
+	# 		header_up X-Forwarded-For {remote_host}
+	# 	}
+	# }
+
+	# --- Raíz /: portal mínimo en lugar de ocupar "/" con ochat ---
+	handle {
+		header Content-Type "text/html; charset=utf-8"
+		respond `<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Fedora LAN Portal</title><style>body{font-family:system-ui,sans-serif;max-width:560px;margin:12vh auto;padding:0 20px;background:#f7f6f2;color:#1c1b18}h1{font-size:1.5rem;margin-bottom:.4rem}p{color:#5c5951;margin-top:0}a.card{display:block;padding:14px 18px;margin-top:14px;background:#fff;border:1px solid #e3dfd6;border-radius:10px;text-decoration:none;color:#0f766e;font-weight:600}a.card:hover{border-color:#0f766e}</style></head><body><h1>Servidor Fedora — Servicios LAN</h1><p>Acceso exclusivo por HTTPS desde 10.11.1.0/24.</p><a class="card" href="/ochat/">ochat — Chat Ollama Local</a></body></html>` 200
 	}
 }

@@ -1023,17 +1023,32 @@ class OllamaWebHandler(BaseHTTPRequestHandler):
         morsel = cookie.get(SESSION_COOKIE_NAME)
         return morsel.value if morsel else ""
 
+    def _cookie_path(self) -> str:
+        env_path = os.environ.get("COOKIE_PATH", "").strip()
+        if env_path:
+            return env_path if env_path.startswith("/") else f"/{env_path}"
+        if self._is_loopback_peer():
+            prefix = self.headers.get("X-Forwarded-Prefix", "").strip()
+            if prefix:
+                if not prefix.startswith("/"):
+                    prefix = f"/{prefix}"
+                if not prefix.endswith("/"):
+                    prefix = f"{prefix}/"
+                return prefix
+        return "/"
+
     def _cookie_header(self, token: str, *, clear: bool = False) -> tuple[str, str]:
         secure_attr = "; Secure" if self._is_https_request() else ""
+        path = self._cookie_path()
         if clear:
             return (
                 "Set-Cookie",
-                f"{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure_attr}",
+                f"{SESSION_COOKIE_NAME}=; Path={path}; HttpOnly; SameSite=Lax; Max-Age=0{secure_attr}",
             )
         max_age = SESSION_TTL_DAYS * 86400
         return (
             "Set-Cookie",
-            f"{SESSION_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure_attr}",
+            f"{SESSION_COOKIE_NAME}={token}; Path={path}; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure_attr}",
         )
 
     def _get_current_user(self) -> User | None:
