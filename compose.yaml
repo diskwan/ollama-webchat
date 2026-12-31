@@ -6,12 +6,13 @@ services:
     restart: unless-stopped
     # network_mode: host permite:
     # 1) conectarse directo a tu Ollama local en http://127.0.0.1:11434
-    # 2) ver la IP real de los clientes en 10.11.1.0/24 para el filtro ALLOWED_CIDRS
+    # 2) ver la IP real de los clientes de tu LAN para el filtro ALLOWED_CIDRS
     network_mode: host
     environment:
       PORT: "8080"
       OLLAMA_HOST: "http://127.0.0.1:11434"
-      ALLOWED_CIDRS: "10.11.1.0/24,127.0.0.0/8,::1/128"
+      # Reemplaza 192.168.1.0/24 por tu subred local real o deja solo loopback si usas Caddy
+      ALLOWED_CIDRS: "127.0.0.0/8,::1/128"
       # Opcional: fija un modelo por defecto si no quieres usar el primero de /api/tags
       # OCHAT_MODEL: "llama3.2"
     volumes:

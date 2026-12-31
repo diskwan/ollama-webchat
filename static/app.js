@@ -439,13 +439,13 @@
       empty.className = "empty-state";
       empty.innerHTML = `
         <h2>Chatea con tu Ollama local</h2>
-        <p>Todas tus conversaciones se guardan en SQLite en este servidor y puedes continuarlas desde cualquier dispositivo de la red <code>10.11.1.0/24</code>.</p>
+        <p>Todas tus conversaciones se guardan en SQLite en este servidor y puedes continuarlas desde cualquier dispositivo de la red <code>192.168.1.0/24</code>.</p>
         <div class="starter-grid">
           <button type="button" class="starter-card" data-prompt="Resume los comandos más útiles de journalctl y systemctl en Fedora para diagnosticar un servicio.">
             <strong>Diagnóstico Fedora</strong>
             <span>Comandos clave de journalctl y systemd</span>
           </button>
-          <button type="button" class="starter-card" data-prompt="Explícame cómo configurar reglas seguras en firewalld para permitir acceso solo desde 10.11.1.0/24.">
+          <button type="button" class="starter-card" data-prompt="Explícame cómo configurar reglas seguras en firewalld para permitir acceso solo desde 192.168.1.0/24.">
             <strong>Red y Firewalld</strong>
             <span>Reglas por subred en Fedora</span>
           </button>
